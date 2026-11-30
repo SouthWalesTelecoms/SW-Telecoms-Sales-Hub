@@ -8697,8 +8697,9 @@ def render_local_page() -> None:
                 st.rerun()
         else:
             st.caption("Nobody else on your list in this area yet: find new local firms below.")
+    render_local_map(area, near, appts)
     with st.container(key="card-sh-new"):
-        section_header("03", "New local firms", "Live from Companies House. Add the ones you like to the list, then call.")
+        section_header("05" if st.session_state.get("lo_map_rid") else "04", "New local firms", "Live from Companies House. Add the ones you like to the list, then call.")
         n1, n2, n3 = st.columns([1.2, 1.4, 0.8])
         town_guess = next((r.get("town") for r in data.values() if isinstance(r, dict) and r.get("town") and area_match(r, area)), "")
         where = n1.text_input("Town or postcode for the search", value=town_guess or area, key=f"lo_where_{area}")
@@ -8909,6 +8910,127 @@ def _map_quick_outcomes(rid: str, r: Dict[str, Any]) -> None:
         done("Do not call", f"🚫 {esc(rec_label(r))} won't be called again.", status="Do not call", clear_next=True)
 
 
+def _map_pins(records: List[Dict[str, Any]], geo: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int, int]:
+    """(pins, how many have no known postcode, how many sit in the middle of their district)."""
+    pins, no_pc, approx = [], 0, 0
+    for r in records:
+        g = geo.get(norm_pc(r.get("postcode") or ""))
+        if not g:
+            no_pc += 1
+            continue
+        approx += 0 if g[2] else 1
+        lat, lon = _pin_spot(r["id"], g[0], g[1])
+        st_ = r.get("status") or "New"
+        lc = last_call(r) or {}
+        pins.append({"rid": r["id"], "lat": lat, "lon": lon, "name": rec_label(r), "status": st_,
+                     "pc": r.get("postcode") or "", "phone": r.get("phone") or r.get("mobile") or "",
+                     "last": (lc.get("at") or "")[:10] or "never",
+                     "colour": list(MAP_PIN_COLOURS.get(st_, (148, 163, 184))) + [215]})
+    return pins, no_pc, approx
+
+
+def _map_locate_missing(records: List[Dict[str, Any]], key: str) -> Dict[str, Any]:
+    """Puts any new postcodes on the map (a button first when there are lots), and returns the locations."""
+    missing = sorted({norm_pc(r.get("postcode") or "") for r in records if norm_pc(r.get("postcode") or "")} - set(geo_all()))
+    if missing:
+        if len(missing) <= MAP_AUTO_LOCATE:
+            bar = st.progress(0.0, text="Finding postcodes on the map…")
+            geo_locate(missing, bar)
+            bar.empty()
+        else:
+            st.info(f"📍 {len(missing):,} postcodes haven't been put on the map yet. It's a one-off: once found, they're"
+                    " saved for everyone. Takes about a minute per 10,000.")
+            if st.button(f"📍 Find all {len(missing):,} postcodes", type="primary", key=key):
+                bar = st.progress(0.0, text="Finding postcodes on the map…")
+                geo_locate(missing, bar)
+                st.rerun()
+    return geo_all()
+
+
+def _map_draw(pins: List[Dict[str, Any]], view: Dict[str, float], key: str, sel_key: str, height: int = 560) -> None:
+    """Draws the pins with a colour key. A clicked pin's id goes in session_state[sel_key]."""
+    ss = st.session_state
+    render_html('<div class="pe-chips">' + "".join(
+        f'<span class="pe-chip" style="border-color:rgb{MAP_PIN_COLOURS[s]};color:rgb{MAP_PIN_COLOURS[s]}">● {esc(s)}'
+        f' ({sum(1 for p in pins if p["status"] == s):,})</span>'
+        for s in PIPELINE if any(p["status"] == s for p in pins)) + "</div>")
+    import pydeck as pdk
+    layer = pdk.Layer("ScatterplotLayer", data=pins, id="crm-pins", get_position=["lon", "lat"],
+                      get_fill_color="colour", get_line_color=[15, 23, 42, 200], stroked=True,
+                      line_width_min_pixels=1, get_radius=60, radius_min_pixels=5, radius_max_pixels=14,
+                      pickable=True, auto_highlight=True)
+    deck = pdk.Deck(layers=[layer], initial_view_state=pdk.ViewState(**view, pitch=0),
+                    tooltip={"html": "<b>{name}</b><br/>{status} · {pc}<br/>Last call: {last}",
+                             "style": {"fontSize": "12px"}})
+    try:
+        ev = st.pydeck_chart(deck, on_select="rerun", selection_mode="single-object", key=key, height=height)
+        objs = (((ev.selection or {}).get("objects") or {}).get("crm-pins") or []) if ev else []
+    except TypeError:  # Older Streamlit: no clicking on the map, so pick from a list instead
+        st.pydeck_chart(deck)
+        objs = []
+        pick = st.selectbox("Customer", [""] + [p["rid"] for p in pins], key=key + "_pick",
+                            format_func=lambda x: next((f'{p["name"]} · {p["pc"]}' for p in pins if p["rid"] == x), "Pick one"))
+        if pick:
+            objs = [{"rid": pick}]
+    if objs and objs[0].get("rid") != ss.get(key + "_last"):
+        ss[key + "_last"] = ss[sel_key] = objs[0].get("rid")
+
+
+def _map_call_card(rid: str, pins: List[Dict[str, Any]], geo: Dict[str, Any], num: str = "03") -> None:
+    """Call card for the clicked pin: open in the Caller, call the nearest ones, or log the outcome right here."""
+    ss = st.session_state
+    r = crm_get().get(rid)
+    if not r:
+        return
+    with st.container(key=f"card-sh-mapcard-{num}"):
+        section_header(num, "Call card", "Ring them, then log the outcome. The pin changes colour straight away.")
+        render_html(record_card_html(r))
+        c1, c2 = st.columns(2)
+        if c1.button("📞 Open in the Caller", key=f"mp_open_{rid}", type="primary", **FULL_WIDTH,
+                     help="The full call screen: notes, what you found out, quotes and deals"):
+            open_in_caller(rid)
+            st.rerun()
+        g = geo.get(norm_pc(r.get("postcode") or ""))
+        near = []
+        if g:
+            here = (g[0], g[1])
+            near = [x for _, x in sorted((_km(here, (p["lat"], p["lon"])), p["rid"]) for p in pins
+                                         if p["rid"] != rid and p["phone"] and p["status"] not in CLOSED)[:20]]
+        if c2.button(f"📍 Call this one + the {len(near)} nearest", key=f"mp_near_{rid}", **FULL_WIDTH,
+                     disabled=not near, help="A call list for one trip: this customer first, then the closest ones"):
+            ss["caller_focus"] = [rid] + near
+            open_in_caller(rid)
+            st.rerun()
+        render_html('<div class="sh-section">One click: outcome & next action</div>')
+        _map_quick_outcomes(rid, r)
+
+
+def render_local_map(area: str, near: List[Dict[str, Any]], appts: List[Tuple[Dict[str, Any], Dict[str, Any]]]) -> None:
+    """The Local hit list's area on a map: who's nearby plus anyone already booked in, clickable for the call card."""
+    ss = st.session_state
+    recs = list({r["id"]: r for r in near + [r for _, r in appts] if r.get("id")}.values())
+    with st.container(key="card-sh-localmap"):
+        section_header("03", f"{area} on the map", "Click a pin for its call card. Green pins are booked in: ring the"
+                       " ones around them.")
+        if not recs:
+            st.caption("Nobody on your list to show here yet.")
+            return
+        geo = _map_locate_missing(recs, "lo_map_locate")
+        pins, no_pc, _ = _map_pins(recs, geo)
+        if no_pc:
+            st.caption(f"{no_pc:,} not on the map: no postcode, or one the map doesn't know yet.")
+        if not pins:
+            return
+        _map_draw(pins, _map_view([(p["lat"], p["lon"]) for p in pins]), f"lo_map_{area}", "lo_map_rid", height=440)
+        if ss.get("lo_map_rid") and ss["lo_map_rid"] not in {p["rid"] for p in pins}:
+            ss["lo_map_rid"] = None  # Picked in another area
+        if ss.get("lo_map_rid") and st.button("Close the call card", key="lo_map_clear"):
+            ss["lo_map_rid"] = None
+            st.rerun()
+    if ss.get("lo_map_rid"):
+        _map_call_card(ss["lo_map_rid"], pins, geo, num="04")
+
+
 def render_map_page() -> None:
     ss = st.session_state
     data = crm_get()
@@ -8939,49 +9061,17 @@ def render_map_page() -> None:
         if when == "Not called in 14 days" and lc and (_when(lc.get("at")) or datetime.min.replace(tzinfo=UK_TZ)) > now_ - timedelta(days=14):
             continue
         shown.append(r)
-    geo = geo_all()
     if GEO_STORE.last_error:
         st.caption("⚠️ " + GEO_STORE.last_error)
-    missing = sorted({norm_pc(r.get("postcode") or "") for r in pool if norm_pc(r.get("postcode") or "")} - set(geo))
-    if missing:
-        if len(missing) <= MAP_AUTO_LOCATE:
-            bar = st.progress(0.0, text="Finding postcodes on the map…")
-            geo_locate(missing, bar)
-            bar.empty()
-            geo = geo_all()
-        else:
-            st.info(f"📍 {len(missing):,} postcodes haven't been put on the map yet. It's a one-off: once found, they're"
-                    " saved for everyone. Takes about a minute per 10,000.")
-            if st.button(f"📍 Find all {len(missing):,} postcodes", type="primary", key="map_locate"):
-                bar = st.progress(0.0, text="Finding postcodes on the map…")
-                geo_locate(missing, bar)
-                st.rerun()
-    pins, no_pc, approx = [], 0, 0
-    for r in shown:
-        g = geo.get(norm_pc(r.get("postcode") or ""))
-        if not g:
-            no_pc += 1
-            continue
-        approx += 0 if g[2] else 1
-        lat, lon = _pin_spot(r["id"], g[0], g[1])
-        st_ = r.get("status") or "New"
-        lc = last_call(r) or {}
-        pins.append({"rid": r["id"], "lat": lat, "lon": lon, "name": rec_label(r), "status": st_,
-                     "pc": r.get("postcode") or "", "phone": r.get("phone") or r.get("mobile") or "",
-                     "last": (lc.get("at") or "")[:10] or "never",
-                     "colour": list(MAP_PIN_COLOURS.get(st_, (148, 163, 184))) + [215]})
+    geo = _map_locate_missing(pool, "map_locate")
+    pins, no_pc, approx = _map_pins(shown, geo)
     capped = len(pins) > MAP_MAX_PINS
     if capped:
         pins = pins[:MAP_MAX_PINS]
     # View fits the area (not the filters), so logging a call doesn't make the map jump
     pool_pts = [tuple(geo[norm_pc(r.get("postcode") or "")][:2]) for r in pool if geo.get(norm_pc(r.get("postcode") or ""))]
-    view = _map_view(pool_pts)
     with st.container(key="card-sh-map"):
         section_header("02", "The map", f"{len(pins):,} pin(s). Click one for its call card. Scroll to zoom, drag to move.")
-        render_html('<div class="pe-chips">' + "".join(
-            f'<span class="pe-chip" style="border-color:rgb{MAP_PIN_COLOURS[s]};color:rgb{MAP_PIN_COLOURS[s]}">● {esc(s)}'
-            f' ({sum(1 for p in pins if p["status"] == s):,})</span>'
-            for s in PIPELINE if any(p["status"] == s for p in pins)) + "</div>")
         notes_ = []
         if no_pc:
             notes_.append(f"{no_pc:,} not shown: no postcode, or one the map doesn't know yet")
@@ -8991,26 +9081,7 @@ def render_map_page() -> None:
             notes_.append(f"showing the first {MAP_MAX_PINS:,}: pick an area to see the rest")
         if notes_:
             st.caption(" · ".join(notes_) + ".")
-        import pydeck as pdk
-        layer = pdk.Layer("ScatterplotLayer", data=pins, id="crm-pins", get_position=["lon", "lat"],
-                          get_fill_color="colour", get_line_color=[15, 23, 42, 200], stroked=True,
-                          line_width_min_pixels=1, get_radius=60, radius_min_pixels=4, radius_max_pixels=14,
-                          pickable=True, auto_highlight=True)
-        deck = pdk.Deck(layers=[layer], initial_view_state=pdk.ViewState(**view, pitch=0),
-                        tooltip={"html": "<b>{name}</b><br/>{status} · {pc}<br/>Last call: {last}",
-                                 "style": {"fontSize": "12px"}})
-        try:
-            ev = st.pydeck_chart(deck, on_select="rerun", selection_mode="single-object", key="map_chart", height=560)
-            objs = (((ev.selection or {}).get("objects") or {}).get("crm-pins") or []) if ev else []
-        except TypeError:  # Older Streamlit: no clicking on the map, so pick from a list instead
-            st.pydeck_chart(deck)
-            objs = []
-            pick = st.selectbox("Customer", [""] + [p["rid"] for p in pins], key="map_pick",
-                                format_func=lambda x: next((f'{p["name"]} · {p["pc"]}' for p in pins if p["rid"] == x), "Pick one"))
-            if pick:
-                objs = [{"rid": pick}]
-        if objs and objs[0].get("rid") != ss.get("map_last_click"):
-            ss["map_last_click"] = ss["map_rid"] = objs[0].get("rid")
+        _map_draw(pins, _map_view(pool_pts), "map_chart", "map_rid")
         b1, b2 = st.columns(2)
         order = {"Call back": 0, "New": 1, "No answer": 2, "Quoted": 3, "Appointment": 4}
         callable_ = [p for p in pins if p["phone"] and p["status"] not in CLOSED]
@@ -9023,34 +9094,10 @@ def render_map_page() -> None:
         if b2.button("Clear the selected pin", key="map_clear", **FULL_WIDTH, disabled=not ss.get("map_rid")):
             ss["map_rid"] = None
             st.rerun()
-    rid = ss.get("map_rid")
-    r = data.get(rid) if rid else None
-    if not r:
+    if not ss.get("map_rid") or ss["map_rid"] not in data:
         st.caption("👆 Click a pin to open its call card here.")
         return
-    with st.container(key="card-sh-mapcard"):
-        section_header("03", "Call card", "Ring them, then log the outcome. The pin changes colour straight away.")
-        render_html(record_card_html(r))
-        c1, c2 = st.columns(2)
-        if c1.button("📞 Open in the Caller", key=f"mp_open_{rid}", type="primary", **FULL_WIDTH,
-                     help="The full call screen: notes, what you found out, quotes and deals"):
-            open_in_caller(rid)
-            st.rerun()
-        g = geo.get(norm_pc(r.get("postcode") or ""))
-        near = []
-        if g:
-            here = (g[0], g[1])
-            for p in pins:
-                if p["rid"] != rid and p["phone"] and p["status"] not in CLOSED:
-                    near.append((_km(here, (p["lat"], p["lon"])), p["rid"]))
-            near = [x for _, x in sorted(near)[:20]]
-        if c2.button(f"📍 Call this one + the {len(near)} nearest", key=f"mp_near_{rid}", **FULL_WIDTH,
-                     disabled=not near, help="A call list for one trip: this customer first, then the closest ones"):
-            ss["caller_focus"] = [rid] + near
-            open_in_caller(rid)
-            st.rerun()
-        render_html('<div class="sh-section">One click: outcome & next action</div>')
-        _map_quick_outcomes(rid, r)
+    _map_call_card(ss["map_rid"], pins, geo)
 
 
 # ---------------- 📈 Overview (management) ----------------
