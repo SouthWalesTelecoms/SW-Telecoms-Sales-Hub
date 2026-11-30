@@ -5876,10 +5876,11 @@ with st.sidebar:
             st.session_state["view"] = st.session_state["w_view"] = st.session_state.pop("_goto_view")
         if "view" not in st.session_state:
             st.session_state["view"] = st.query_params.get("view") if st.query_params.get("view") in (
-                "customers", "caller", "callbacks", "pipeline", "local", "overview", "prospect", "activity") else "caller"
+                "customers", "caller", "callbacks", "pipeline", "local", "overview", "prospect", "activity", "map") else "caller"
         _n_to_call = 0
         _views = {"caller": "📞  Caller", "callbacks": "🗓  Call-backs", "customers": "📇  Customers",
                   "pipeline": "💼  Pipeline", "overview": "📈  Overview", "local": "📍  Local hit list",
+                  "map": "🗺️  CRM Map",
                   "prospect": "🎯  Prospecting", "activity": "✉️  Email activity"}
         if st.session_state["view"] not in _views:
             st.session_state["view"] = "caller"
@@ -8649,6 +8650,10 @@ def render_local_page() -> None:
         if not area:
             st.caption("Type an area, or book an appointment in the Caller and press 'Fill the diary'.")
             return
+        if st.button(f"🗺️ See {area} on the CRM Map", key="local_open_map"):
+            ss["map_area_in"] = area
+            goto_view("map")
+            st.rerun()
         near = []
         appts = []
         for r in data.values():
@@ -8758,6 +8763,294 @@ def render_local_page() -> None:
                 st.caption("Tick firms, then add them. Enriched firms with a phone number join the Caller straight away.")
             else:
                 st.caption("Everything found is already on your list. Try another sector.")
+
+
+# ---------------- 🗺️ CRM Map ----------------
+GEO_STORE = SentLog("GITHUB_GEO_PATH", "geo.json", ".sales_hub_geo.json", compact=True)
+MAP_PIN_COLOURS = {  # RGB per status: open work bright, closed work dim
+    "New": (59, 130, 246), "No answer": (148, 163, 184), "Call back": (245, 158, 11),
+    "Appointment": (34, 197, 94), "Quoted": (20, 184, 166), "Won": (168, 85, 247), "Installed": (168, 85, 247),
+    "Lost": (100, 116, 139), "Not interested": (100, 116, 139), "Do not call": (239, 68, 68),
+    "Bad number": (239, 68, 68),
+}
+MAP_MAX_PINS = 15000
+MAP_AUTO_LOCATE = 1500  # Postcodes looked up without asking; more than this waits for a button press
+
+
+@st.cache_resource(show_spinner=False)
+def _geo_cache() -> Dict[str, Any]:
+    """Shared by every session: {POSTCODE: [lat, lon, exact?] or [] when postcodes.io doesn't know it}."""
+    return {"pcs": None}
+
+
+def geo_all() -> Dict[str, Any]:
+    c = _geo_cache()
+    if c["pcs"] is None:
+        c["pcs"] = GEO_STORE.load()
+    return c["pcs"]
+
+
+def geo_locate(postcodes: List[str], progress: Optional[Any] = None) -> int:
+    """Looks up postcodes on postcodes.io (100 at a time, free, no key) and saves them for everyone.
+    Ones it doesn't know (old or mistyped) fall back to the middle of their district. Returns how many were found."""
+    pcs = sorted({norm_pc(p) for p in postcodes if norm_pc(p)} - set(geo_all()))
+    if not pcs:
+        return 0
+    found: Dict[str, Any] = {}
+    for i in range(0, len(pcs), 100):
+        chunk = pcs[i:i + 100]
+        try:
+            resp = requests.post("https://api.postcodes.io/postcodes", json={"postcodes": chunk},
+                                 headers=FREE_HEADERS, timeout=20)
+            rows = (resp.json().get("result") or []) if resp.status_code == 200 else []
+        except (requests.exceptions.RequestException, ValueError):
+            rows = []
+        if not rows:
+            continue  # Try these again next time rather than marking them unknown
+        for row in rows:
+            res = row.get("result") or {}
+            q = norm_pc(row.get("query") or "")
+            if res.get("latitude") is not None:
+                found[q] = [round(res["latitude"], 5), round(res["longitude"], 5), 1]
+            else:
+                found[q] = []
+        if progress is not None:
+            progress.progress(min(1.0, (i + 100) / len(pcs)), text=f"Finding postcodes on the map… {min(i + 100, len(pcs)):,} of {len(pcs):,}")
+    outcodes: Dict[str, Optional[List[float]]] = {}
+    for q, v in found.items():
+        if v:
+            continue
+        oc = pc_district(q)
+        if oc and oc not in outcodes:
+            data = _free_get_json(f"https://api.postcodes.io/outcodes/{oc}")
+            res = (data or {}).get("result") or {}
+            outcodes[oc] = [round(res["latitude"], 5), round(res["longitude"], 5), 0] if res.get("latitude") else None
+        if oc and outcodes.get(oc):
+            found[q] = outcodes[oc]
+    if not found:
+        return 0
+    geo_all().update(found)
+    try:
+        _geo_cache()["pcs"] = GEO_STORE.apply(found, f"Map: located {len(found)} postcode(s)") or geo_all()
+    except Exception as exc:
+        st.session_state["crm_error"] = f"Couldn't save map locations to GitHub ({exc}). They'll be looked up again later."
+    return sum(1 for v in found.values() if v)
+
+
+def _pin_spot(rid: str, lat: float, lon: float) -> Tuple[float, float]:
+    """Firms sharing a postcode sit on the same spot: nudge each one a little (same nudge every time) so each can be clicked."""
+    h = int(hashlib.md5(rid.encode()).hexdigest()[:8], 16)
+    return lat + ((h & 0xFFFF) / 0xFFFF - 0.5) * 0.0012, lon + ((h >> 16) / 0xFFFF - 0.5) * 0.002
+
+
+def _km(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+    import math
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 6371 * 2 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def _map_view(points: List[Tuple[float, float]]) -> Dict[str, float]:
+    """Centre and zoom that fit these points."""
+    import math
+    if not points:
+        return {"latitude": 51.6, "longitude": -3.4, "zoom": 8}  # South Wales
+    lats, lons = [p[0] for p in points], [p[1] for p in points]
+    span = max(max(lons) - min(lons), (max(lats) - min(lats)) * 1.7, 0.01)
+    zoom = max(5.5, min(14.0, math.log2(360 / span) - 0.6))
+    return {"latitude": round((max(lats) + min(lats)) / 2, 3), "longitude": round((max(lons) + min(lons)) / 2, 3),
+            "zoom": round(zoom, 1)}
+
+
+def _map_quick_outcomes(rid: str, r: Dict[str, Any]) -> None:
+    """The Caller's one-click outcomes, right under the map. The card stays open so you see the pin change."""
+    ss = st.session_state
+    today = now_uk().date()
+    nwd = next_working_day(today)
+    notes = st.text_area("Call notes", key=f"mp_notes_{rid}", height=70, placeholder="What did they say?")
+
+    def done(outcome: str, msg: str, **kw: Any) -> None:
+        log_outcome(rid, outcome, notes, **kw)
+        ss["sh_flash"] = msg
+        st.rerun()
+
+    o1, o2, o3 = st.columns(3)
+    if o1.button("📵 No answer", key=f"mp_na_{rid}", **FULL_WIDTH, help=f"Try again {nwd.strftime('%a %d %b')}"):
+        done("No answer", f"📵 No answer from {esc(rec_label(r))}: back on the list {nwd.strftime('%a %d %b')}.",
+             next_action=nwd, status="No answer" if r.get("status") in (None, "", "New", "No answer") else None)
+    if o2.button("🔁 Tomorrow", key=f"mp_cb1_{rid}", **FULL_WIDTH, help=f"Call back {nwd.strftime('%a %d %b')}"):
+        done("Call back", f"🔁 Call back {esc(rec_label(r))} on {nwd.strftime('%a %d %b')}.",
+             next_action=nwd, status="Call back")
+    nxt_week = today + timedelta(days=(7 - today.weekday()) or 7)
+    if o3.button("🔁 Next week", key=f"mp_cb7_{rid}", **FULL_WIDTH, help=f"Call back {nxt_week.strftime('%a %d %b')}"):
+        done("Call back", f"🔁 Call back {esc(rec_label(r))} on {nxt_week.strftime('%a %d %b')}.",
+             next_action=nxt_week, status="Call back")
+    with st.expander("📅 Book an appointment"):
+        ap1, ap2, ap3 = st.columns([1, 0.8, 1])
+        ap_date = ap1.date_input("Date", value=next_working_day(today, 2), min_value=today, format="DD/MM/YYYY",
+                                 key=f"mp_apd_{rid}")
+        ap_time = ap2.time_input("Time", value=dt_time(10, 0), step=900, key=f"mp_apt_{rid}")
+        ap_kind = ap3.selectbox("Type", ["On site visit", "Phone call", "Video call", "At our office"], key=f"mp_apk_{rid}")
+        aw1, aw2 = st.columns(2)
+        ap_with = aw1.text_input("Meeting with", value=r.get("contact") or "", key=f"mp_apw_{rid}")
+        ap_rep = rep_picker(aw2, "Sales rep going", key=f"mp_aprep_{rid}")
+        if st.button("📅 Appointment booked", key=f"mp_ap_{rid}", type="primary", **FULL_WIDTH):
+            at = datetime.combine(ap_date, ap_time).replace(tzinfo=UK_TZ).isoformat(timespec="minutes")
+            done("Appointment booked", f"📅 Booked: {esc(rec_label(r))}, {ap_date.strftime('%a %d %b')} at"
+                 f" {ap_time.strftime('%H:%M')} ({esc(ap_kind.lower())}). Pins nearby are worth a call.",
+                 next_action=ap_date, status="Appointment",
+                 appt={"at": at, "kind": ap_kind, "with": ap_with.strip(), "notes": notes.strip(), "rep": ap_rep})
+    x1, x2, x3 = st.columns(3)
+    if x1.button("👎 Not interested", key=f"mp_ni_{rid}", **FULL_WIDTH):
+        done("Not interested", f"👎 {esc(rec_label(r))} marked not interested.", status="Not interested", clear_next=True)
+    if x2.button("☎️ Wrong number", key=f"mp_bad_{rid}", **FULL_WIDTH):
+        done("Wrong number", f"☎️ {esc(rec_label(r))} marked as a bad number.", status="Bad number", clear_next=True)
+    if x3.button("🚫 Do not call", key=f"mp_dnc_{rid}", **FULL_WIDTH, help="They asked not to be called again"):
+        done("Do not call", f"🚫 {esc(rec_label(r))} won't be called again.", status="Do not call", clear_next=True)
+
+
+def render_map_page() -> None:
+    ss = st.session_state
+    data = crm_get()
+    now_ = now_uk()
+    sh_hero('CRM <span>map</span>', "Every customer on the list as a pin. Click one to see the call card and log the"
+            " call, or send a whole cluster to the Caller.", [], "See the patch, plan the calls")
+    flash()
+    show_crm_error()
+    if ss.get("map_area_in"):  # Sent here from the Local hit list
+        ss["map_area"] = ss.pop("map_area_in")
+    with st.container(key="card-sh-mapfilter"):
+        section_header("01", "What to show", "Narrow it down to an area, or leave it blank for the whole list.")
+        f1, f2, f3 = st.columns([1, 1.6, 1])
+        area = f1.text_input("Area", key="map_area", placeholder="e.g. CF10, NP or Bridgend").strip()
+        open_st = [s for s in PIPELINE if s not in CLOSED]
+        statuses = f2.multiselect("Status", PIPELINE, default=open_st, key="map_status")
+        when = f3.selectbox("Calls", ["Everyone", "Due a call now", "Not called yet", "Not called in 14 days"], key="map_when")
+    pool = [r for r in data.values() if isinstance(r, dict) and r.get("id") and (not area or area_match(r, area))]
+    shown = []
+    for r in pool:
+        if statuses and (r.get("status") or "New") not in statuses:
+            continue
+        lc = last_call(r)
+        if when == "Due a call now" and not due_now(r, now_):
+            continue
+        if when == "Not called yet" and lc and lc.get("by") != "Old sheet":
+            continue
+        if when == "Not called in 14 days" and lc and (_when(lc.get("at")) or datetime.min.replace(tzinfo=UK_TZ)) > now_ - timedelta(days=14):
+            continue
+        shown.append(r)
+    geo = geo_all()
+    if GEO_STORE.last_error:
+        st.caption("⚠️ " + GEO_STORE.last_error)
+    missing = sorted({norm_pc(r.get("postcode") or "") for r in pool if norm_pc(r.get("postcode") or "")} - set(geo))
+    if missing:
+        if len(missing) <= MAP_AUTO_LOCATE:
+            bar = st.progress(0.0, text="Finding postcodes on the map…")
+            geo_locate(missing, bar)
+            bar.empty()
+            geo = geo_all()
+        else:
+            st.info(f"📍 {len(missing):,} postcodes haven't been put on the map yet. It's a one-off: once found, they're"
+                    " saved for everyone. Takes about a minute per 10,000.")
+            if st.button(f"📍 Find all {len(missing):,} postcodes", type="primary", key="map_locate"):
+                bar = st.progress(0.0, text="Finding postcodes on the map…")
+                geo_locate(missing, bar)
+                st.rerun()
+    pins, no_pc, approx = [], 0, 0
+    for r in shown:
+        g = geo.get(norm_pc(r.get("postcode") or ""))
+        if not g:
+            no_pc += 1
+            continue
+        approx += 0 if g[2] else 1
+        lat, lon = _pin_spot(r["id"], g[0], g[1])
+        st_ = r.get("status") or "New"
+        lc = last_call(r) or {}
+        pins.append({"rid": r["id"], "lat": lat, "lon": lon, "name": rec_label(r), "status": st_,
+                     "pc": r.get("postcode") or "", "phone": r.get("phone") or r.get("mobile") or "",
+                     "last": (lc.get("at") or "")[:10] or "never",
+                     "colour": list(MAP_PIN_COLOURS.get(st_, (148, 163, 184))) + [215]})
+    capped = len(pins) > MAP_MAX_PINS
+    if capped:
+        pins = pins[:MAP_MAX_PINS]
+    # View fits the area (not the filters), so logging a call doesn't make the map jump
+    pool_pts = [tuple(geo[norm_pc(r.get("postcode") or "")][:2]) for r in pool if geo.get(norm_pc(r.get("postcode") or ""))]
+    view = _map_view(pool_pts)
+    with st.container(key="card-sh-map"):
+        section_header("02", "The map", f"{len(pins):,} pin(s). Click one for its call card. Scroll to zoom, drag to move.")
+        render_html('<div class="pe-chips">' + "".join(
+            f'<span class="pe-chip" style="border-color:rgb{MAP_PIN_COLOURS[s]};color:rgb{MAP_PIN_COLOURS[s]}">● {esc(s)}'
+            f' ({sum(1 for p in pins if p["status"] == s):,})</span>'
+            for s in PIPELINE if any(p["status"] == s for p in pins)) + "</div>")
+        notes_ = []
+        if no_pc:
+            notes_.append(f"{no_pc:,} not shown: no postcode, or one the map doesn't know yet")
+        if approx:
+            notes_.append(f"{approx:,} placed in the middle of their district (postcode not recognised)")
+        if capped:
+            notes_.append(f"showing the first {MAP_MAX_PINS:,}: pick an area to see the rest")
+        if notes_:
+            st.caption(" · ".join(notes_) + ".")
+        import pydeck as pdk
+        layer = pdk.Layer("ScatterplotLayer", data=pins, id="crm-pins", get_position=["lon", "lat"],
+                          get_fill_color="colour", get_line_color=[15, 23, 42, 200], stroked=True,
+                          line_width_min_pixels=1, get_radius=60, radius_min_pixels=4, radius_max_pixels=14,
+                          pickable=True, auto_highlight=True)
+        deck = pdk.Deck(layers=[layer], initial_view_state=pdk.ViewState(**view, pitch=0),
+                        tooltip={"html": "<b>{name}</b><br/>{status} · {pc}<br/>Last call: {last}",
+                                 "style": {"fontSize": "12px"}})
+        try:
+            ev = st.pydeck_chart(deck, on_select="rerun", selection_mode="single-object", key="map_chart", height=560)
+            objs = (((ev.selection or {}).get("objects") or {}).get("crm-pins") or []) if ev else []
+        except TypeError:  # Older Streamlit: no clicking on the map, so pick from a list instead
+            st.pydeck_chart(deck)
+            objs = []
+            pick = st.selectbox("Customer", [""] + [p["rid"] for p in pins], key="map_pick",
+                                format_func=lambda x: next((f'{p["name"]} · {p["pc"]}' for p in pins if p["rid"] == x), "Pick one"))
+            if pick:
+                objs = [{"rid": pick}]
+        if objs and objs[0].get("rid") != ss.get("map_last_click"):
+            ss["map_last_click"] = ss["map_rid"] = objs[0].get("rid")
+        b1, b2 = st.columns(2)
+        order = {"Call back": 0, "New": 1, "No answer": 2, "Quoted": 3, "Appointment": 4}
+        callable_ = [p for p in pins if p["phone"] and p["status"] not in CLOSED]
+        if b1.button(f"📞 Call everyone on the map ({len(callable_):,})", key="map_call_all", **FULL_WIDTH,
+                     disabled=not callable_, help="Sends them to the Caller as your call list, nearest first"):
+            callable_.sort(key=lambda p: (round(p["lat"], 2), round(p["lon"], 2), order.get(p["status"], 5)))
+            ss["caller_focus"] = [p["rid"] for p in callable_]
+            open_in_caller(ss["caller_focus"][0])
+            st.rerun()
+        if b2.button("Clear the selected pin", key="map_clear", **FULL_WIDTH, disabled=not ss.get("map_rid")):
+            ss["map_rid"] = None
+            st.rerun()
+    rid = ss.get("map_rid")
+    r = data.get(rid) if rid else None
+    if not r:
+        st.caption("👆 Click a pin to open its call card here.")
+        return
+    with st.container(key="card-sh-mapcard"):
+        section_header("03", "Call card", "Ring them, then log the outcome. The pin changes colour straight away.")
+        render_html(record_card_html(r))
+        c1, c2 = st.columns(2)
+        if c1.button("📞 Open in the Caller", key=f"mp_open_{rid}", type="primary", **FULL_WIDTH,
+                     help="The full call screen: notes, what you found out, quotes and deals"):
+            open_in_caller(rid)
+            st.rerun()
+        g = geo.get(norm_pc(r.get("postcode") or ""))
+        near = []
+        if g:
+            here = (g[0], g[1])
+            for p in pins:
+                if p["rid"] != rid and p["phone"] and p["status"] not in CLOSED:
+                    near.append((_km(here, (p["lat"], p["lon"])), p["rid"]))
+            near = [x for _, x in sorted(near)[:20]]
+        if c2.button(f"📍 Call this one + the {len(near)} nearest", key=f"mp_near_{rid}", **FULL_WIDTH,
+                     disabled=not near, help="A call list for one trip: this customer first, then the closest ones"):
+            ss["caller_focus"] = [rid] + near
+            open_in_caller(rid)
+            st.rerun()
+        render_html('<div class="sh-section">One click: outcome & next action</div>')
+        _map_quick_outcomes(rid, r)
 
 
 # ---------------- 📈 Overview (management) ----------------
@@ -9777,7 +10070,8 @@ def ch_cleanse(rids: List[str]) -> Tuple[int, int, int]:
 def dispatch_sales_hub_views() -> None:
     view = st.session_state.get("view")
     pages = {"customers": render_customers_page, "caller": render_caller_page, "callbacks": render_callbacks_page,
-             "pipeline": render_pipeline_page, "local": render_local_page, "overview": render_overview_page}
+             "pipeline": render_pipeline_page, "local": render_local_page, "overview": render_overview_page,
+             "map": render_map_page}
     if view not in pages:
         return
     render_html(SH_CSS + CALL_CSS)
