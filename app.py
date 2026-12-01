@@ -4544,10 +4544,10 @@ class ZohoCRM:
         if fields:
             self._row_result(self._request("PUT", "/crm/v8/Leads", json={"data": [dict(fields, id=record_id)]}))
 
-    def add_note(self, record_id: str, title: str, content: str) -> None:
+    def add_note(self, record_id: str, title: str, content: str, module: str = "Leads") -> None:
         note = {"Note_Title": title, "Note_Content": content,
-                "Parent_Id": {"module": {"api_name": "Leads"}, "id": record_id}}
-        self._row_result(self._request("POST", f"/crm/v8/Leads/{record_id}/Notes", json={"data": [note]}))
+                "Parent_Id": {"module": {"api_name": module}, "id": record_id}}
+        self._row_result(self._request("POST", f"/crm/v8/{module}/{record_id}/Notes", json={"data": [note]}))
 
     def record_tags(self, module: str, record_id: str) -> List[str]:
         body = self._request("GET", f"/crm/v8/{module}/{record_id}", params={"fields": "Tag"}) or {}
@@ -7868,6 +7868,14 @@ def log_outcome(rid: str, outcome: str, notes: str = "", next_action: Optional[d
         rec["deal"]["won_by"] = deal.get("won_by") or rec["deal"].get("won_by") or who
     if not rec.get("owner"):
         rec["owner"] = who
+    if appt and zoho_appt_on():
+        ok, msg = zoho_send_appt(rec, rec["appointments"][-1], notes)
+        if not ok:
+            rec["zoho_pending"] = (rec.get("zoho_pending") or []) + [
+                {"appt": rec["appointments"][-1], "notes": notes.strip(), "error": msg}]
+        st.session_state["sh_flash_zoho"] = (f"✅ {esc(msg)}" if ok else
+                                             f"⚠️ Not sent to Zoho yet ({esc(msg)}). It's saved here and will try again:"
+                                             " look for 'Send to Zoho' at the top of the page.")
     crm_save({rid: rec}, f"{outcome}: {rec_label(rec)}")
 
 
@@ -7955,6 +7963,9 @@ def kpis(items: List[Tuple[str, str, str, str]], n: int = 4) -> None:
 
 def flash(key: str = "sh_flash") -> None:
     msg = st.session_state.pop(key, None)
+    extra = st.session_state.pop("sh_flash_zoho", None) if key == "sh_flash" else None
+    if extra:
+        msg = (msg + "<br/>" if msg else "") + extra
     if msg:
         render_html(f'<div class="sh-flash">{msg}</div>')
 
@@ -8448,8 +8459,15 @@ def render_caller_page() -> None:
                            "Everyone due has been called. Change 'Who to call', or upload more customers.")
         return
     ss["caller_rid"] = rid
-    r = data[rid]
+    r = caller_ch_check(rid) or data[rid]
     pos = order.index(rid) + 1 if rid in order else 0
+    if r.get("trading_ok") is False:
+        k1, k2 = st.columns([3, 1])
+        k1.error(f"🏛 Companies House says {rec_label(r)} is **{r.get('company_status') or 'no longer trading'}**."
+                 " Worth skipping: they're left out of the call list from now on.")
+        if k2.button("⏭ Skip to the next one", key=f"ca_chskip_{rid}", type="primary", **FULL_WIDTH):
+            ss["caller_rid"] = None
+            st.rerun()
     left, right = st.columns([1.25, 1], gap="large")
     with left:
         with st.container(key="card-sh-now"):
@@ -10163,6 +10181,197 @@ def render_funnel(recs: List[Dict[str, Any]], start: date, period: str) -> None:
                 st.caption("No sits or sales in this period.")
 
 
+# ---------------- 📅 Appointments → Zoho ----------------
+def zoho_appt_on() -> bool:
+    """On whenever Zoho is connected. Turn off with ZOHO_SEND_APPOINTMENTS = "no" in Secrets."""
+    return ZOHO.configured and _secret_value("ZOHO_SEND_APPOINTMENTS", "yes").strip().lower() not in ("no", "false", "0", "off")
+
+
+def _phone_variants(*nums: str) -> List[str]:
+    out: List[str] = []
+    for n in nums:
+        d = re.sub(r"\D", "", n or "")
+        if len(d) < 9:
+            continue
+        if d.startswith("44"):
+            d = "0" + d[2:]
+        norm = normalise_uk_phone(d) or d
+        out += [norm, d, "+44" + d[1:], "+44 " + norm[1:]]
+    return list(dict.fromkeys(out))
+
+
+def zoho_find_for(rec: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
+    """(module, id, name) of this firm in Zoho: a lead by name, email or phone, else a customer account by name."""
+    names = [n for n in dict.fromkeys([rec.get("company") or "", rec.get("trading_name") or ""]) if n.strip()]
+    conds = []
+    if names:
+        conds.append(f"Company in ({', '.join(_q(n) for n in names)})")
+    if rec.get("email"):
+        conds.append(f"Email = {_q(rec['email'])}")
+    phones = _phone_variants(rec.get("phone") or "", rec.get("mobile") or "")
+    if phones:
+        conds.append(f"Phone in ({', '.join(_q(p) for p in phones)})")
+        conds.append(f"Mobile in ({', '.join(_q(p) for p in phones)})")
+    if conds:
+        rows = ZOHO.coql(f"select Company, Lead_Status from Leads where {_either(conds)} limit 0, 5")
+        if rows:
+            return "Leads", str(rows[0].get("id")), rows[0].get("Company") or ""
+    if names:
+        rows = ZOHO.coql(f"select Account_Name from Accounts where Account_Name in ({', '.join(_q(n) for n in names)}) limit 0, 5")
+        if rows:
+            return "Accounts", str(rows[0].get("id")), rows[0].get("Account_Name") or ""
+    return None
+
+
+def zoho_appt_status() -> str:
+    """The Lead Status to use for a booked appointment: ZOHO_APPOINTMENT_STATUS in Secrets, or the best match in Zoho."""
+    opts = ZOHO.picklist(st.session_state.get("pe_lead_fields") or {}, "Lead_Status")
+    want = _secret_value("ZOHO_APPOINTMENT_STATUS", "").strip()
+    if want:
+        return want
+    return next((o for o in opts if "appoint" in o.lower()), "") or next((o for o in opts if o.lower() == "contacted"), "")
+
+
+def zoho_new_lead_fields(rec: Dict[str, Any], status: str) -> Dict[str, Any]:
+    name = rec_label(rec)
+    person = (rec.get("contact") or "").split()
+    f: Dict[str, Any] = {"Company": rec.get("company") or name}
+    if len(person) >= 2:
+        f["First_Name"], f["Last_Name"] = " ".join(person[:-1]), person[-1]
+    else:
+        f["Last_Name"] = person[0] if person else name  # Zoho needs a Last Name
+    for k, api in (("role", "Designation"), ("phone", "Phone"), ("mobile", "Mobile"), ("email", "Email"),
+                   ("website", "Website"), ("address", "Street"), ("town", "City"), ("postcode", "Zip_Code")):
+        if rec.get(k):
+            f[api] = str(rec[k])
+    if lead_source_ok():
+        f["Lead_Source"] = zoho_lead_source()
+    if status:
+        f["Lead_Status"] = status
+    f["Description"] = (f"Added by the SW Sales Hub when {rec['appointments'][-1].get('booked_by') or 'a caller'} booked"
+                        f" an appointment on {now_uk().strftime('%d %b %Y')}."
+                        + (f" Company number: {rec['company_number']}." if rec.get("company_number") else ""))
+    return f
+
+
+def zoho_appt_note(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tuple[str, str]:
+    when = _when(appt.get("at"))
+    title = "📅 Appointment booked" + (f": {when.strftime('%a %d %b %Y, %H:%M')}" if when else "")
+    lines = [f"When: {when.strftime('%A %d %B %Y at %H:%M') if when else appt.get('at', '')}",
+             f"Type: {appt.get('kind') or ''}", f"Meeting with: {appt.get('with') or rec.get('contact') or ''}",
+             f"Sales rep going: {appt.get('rep') or ''}", f"Booked by: {appt.get('booked_by') or ''}",
+             "Address: " + ", ".join(x for x in (rec.get("address"), rec.get("town"), rec.get("postcode")) if x),
+             f"Phone: {rec.get('phone') or rec.get('mobile') or ''}"]
+    if notes.strip():
+        lines.append(f"Call notes: {notes.strip()}")
+    lines.append("Booked in the SW Sales Hub.")
+    return title, "\n".join(l for l in lines if not l.endswith(": "))
+
+
+def zoho_send_appt(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tuple[bool, str]:
+    """Puts a booked appointment into Zoho: updates their lead (or customer account), or creates a lead.
+    Changes rec in place (remembers the Zoho record). Returns (ok, message)."""
+    err = load_zoho_meta()
+    if err:
+        return False, err
+    try:
+        title, body = zoho_appt_note(rec, appt, notes)
+        status = zoho_appt_status()
+        module, zid = rec.get("zoho_module") or "Leads", rec.get("zoho_id")
+        what = ""
+        if not zid:
+            hit = zoho_find_for(rec)
+            if hit:
+                module, zid, _nm = hit
+        if module == "Accounts" and zid:
+            ZOHO.add_note(str(zid), title, body, module="Accounts")
+            what = "Sent to Zoho: they're already a customer, so it's a note on their account."
+        elif zid:
+            if status:
+                ZOHO.update_lead(str(zid), {"Lead_Status": status})
+            ZOHO.add_note(str(zid), title, body)
+            what = "Sent to Zoho: their lead is updated" + (f" to '{status}'" if status else "") + " with the appointment."
+        else:
+            zid = ZOHO.create_lead(zoho_new_lead_fields(rec, status))
+            if not zid:
+                return False, "Zoho didn't return the new lead"
+            ZOHO.add_note(str(zid), title, body)
+            what = "Sent to Zoho: new lead added with the appointment."
+        rec["zoho_id"], rec["zoho_module"] = str(zid), module
+        rec["zoho_sent_at"] = now_uk().isoformat(timespec="seconds")
+        return True, what
+    except ZohoError as exc:
+        return False, str(exc)
+    except Exception as exc:  # Network trouble: try again later
+        return False, f"couldn't reach Zoho ({type(exc).__name__})"
+
+
+def zoho_retry_pending() -> Tuple[int, int]:
+    data = crm_get()
+    ok = bad = 0
+    changes: Dict[str, Dict[str, Any]] = {}
+    for rid, r in data.items():
+        if not isinstance(r, dict) or not r.get("zoho_pending"):
+            continue
+        rec, left = dict(r), []
+        for item in r["zoho_pending"]:
+            good, msg = zoho_send_appt(rec, item.get("appt") or {}, item.get("notes") or "")
+            if good:
+                ok += 1
+            else:
+                bad += 1
+                left.append(dict(item, error=msg))
+        rec["zoho_pending"] = left
+        changes[rid] = rec
+    if changes:
+        crm_save(changes, f"Zoho: sent {ok} waiting appointment(s)")
+    return ok, bad
+
+
+def render_zoho_pending() -> None:
+    if not zoho_appt_on():
+        return
+    waiting = [r for r in crm_get().values() if isinstance(r, dict) and r.get("zoho_pending")]
+    if not waiting:
+        return
+    n = sum(len(r["zoho_pending"]) for r in waiting)
+    last = waiting[0]["zoho_pending"][-1].get("error") or ""
+    w1, w2 = st.columns([3, 1])
+    w1.warning(f"📅 {n} appointment(s) not in Zoho yet ({', '.join(rec_label(r) for r in waiting[:3])}"
+               f"{'…' if len(waiting) > 3 else ''}). Last problem: {last}")
+    if w2.button("📤 Send to Zoho", key="zoho_pending_go", **FULL_WIDTH):
+        with st.spinner("Sending to Zoho…"):
+            ok, bad = zoho_retry_pending()
+        st.session_state["sh_flash"] = f"📤 Sent {ok} appointment(s) to Zoho." + (f" {bad} still waiting." if bad else "")
+        st.rerun()
+
+
+# ---------------- 🏛 Automatic Companies House check in the Caller ----------------
+def caller_ch_check(rid: str) -> Optional[Dict[str, Any]]:
+    """Checks the firm about to be dialled if it hasn't been checked in 30 days. Returns the updated record, or None."""
+    ss = st.session_state
+    key = ch_api_key if "ch_api_key" in globals() else secret_ch_key
+    if not key or _secret_value("AUTO_CH_CHECK", "yes").strip().lower() in ("no", "false", "0", "off"):
+        return None
+    done = ss.setdefault("ch_auto_done", set())
+    r = crm_get().get(rid)
+    if not r or rid in done or not (r.get("company_number") or r.get("company")):
+        return None
+    if str(r.get("ch_checked_at") or "") >= (now_uk() - timedelta(days=30)).isoformat():
+        return None
+    done.add(rid)
+    with st.spinner("🏛 Checking Companies House before you dial…"):
+        try:
+            upd, _note = ch_check_one(dict(r), key)
+        except Exception:
+            return None  # Never hold up a call: it'll try again next time they come up
+    upd = upd or {"ch_checked_at": now_uk().isoformat(timespec="seconds")}  # Not found: don't keep asking
+    latest = crm_get().get(rid) or r
+    rec = {**latest, **upd}
+    crm_save({rid: rec}, f"Companies House check: {rec_label(rec)}")
+    return rec
+
+
 # ---------------- 🏛 Companies House check (free, light: 2 calls per firm) ----------------
 CH_BATCH = 100
 
@@ -10265,6 +10474,7 @@ def dispatch_sales_hub_views() -> None:
     if view not in pages:
         return
     render_html(SH_CSS + CALL_CSS)
+    render_zoho_pending()
     pages[view]()
     data = crm_get()
     today = now_uk().date()
