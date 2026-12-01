@@ -7710,7 +7710,7 @@ def notsold_record(row: Dict[str, Any], source: str, stamp: str) -> Optional[Dic
            "phone": phone if not phone.startswith("07") else "", "mobile": phone if phone.startswith("07") else "",
            "postcode": g("PostCode").upper(), "credit_rating": _int(row.get("CreditRating")),
            "incorporated": _iso(row.get("IncorporationDate")), "campaign": g("CampaignGenerated"),
-           "status": status, "next_action": now_uk().date().isoformat() if status == "Call back" else "",
+           "status": status, "next_action": "",  # No date: an old sheet's "callback" isn't a promise to ring today
            "tags": tags, "calls": calls, "source": source, "created_at": stamp}
     rec["sector"] = guess_sector(rec["company"])
     return {k: v for k, v in rec.items() if v not in ("", None) or k in ("calls", "tags")}
@@ -9464,6 +9464,71 @@ def seg_summary(seg: Dict[str, Any]) -> str:
     return " · ".join(bits) or "Everyone"
 
 
+SEG_NEUTRAL = dict(SEG_DEFAULT, tps=TPS_OPTS[1], trading_only=False)
+SEG_WHY = [("emp", "staff size", "no staff number on record"), ("credit", "credit", "no credit rating"),
+           ("lease", "contract / lease end", "no end date known"), ("status", "status", ""),
+           ("sectors", "sector", ""), ("markets", "leased equipment", ""), ("assets", "leased asset", ""),
+           ("lines", "phone line type", ""), ("tags", "tags", ""), ("sources", "where they came from", ""),
+           ("handsets_min", "handsets", ""), ("owner", "whose", ""), ("gaps", "missing email or phone", ""),
+           ("q", "search", "")]
+
+
+def seg_explain(seg: Dict[str, Any], for_caller: bool = False) -> str:
+    """Once an area is picked: how many are in it, and what each filter takes out, so a small list makes sense."""
+    place = {k: seg.get(k) for k in ("areas", "district", "regions")}
+    if not any(place.values()):
+        return ""
+    data = crm_get()
+    today = now_uk().date()
+    base = [r for r in data.values() if isinstance(r, dict) and seg_match(r, dict(SEG_NEUTRAL, **place), today)]
+    if not base:
+        return ""
+    where = ", ".join((seg.get("areas") or []) + [x for x in [seg.get("district")] if x] + (seg.get("regions") or []))
+    out = []
+    for k, label, unknown_label in SEG_WHY:
+        if not seg.get(k) or seg.get(k) == SEG_DEFAULT.get(k):
+            continue
+        fails = [r for r in base if not seg_match(r, dict(SEG_NEUTRAL, **place, **{k: seg[k]}), today, crm_user())]
+        if not fails:
+            continue
+        if k == "emp":
+            unk = sum(1 for r in fails if emp_band(r.get("employees")) == "Unknown")
+            if unk:
+                out.append(f"{unk:,} have {unknown_label} (add 'Unknown' to Staff to include them)")
+            if len(fails) - unk:
+                out.append(f"{len(fails) - unk:,} are a different {label}")
+        elif k == "credit":
+            unk = sum(1 for r in fails if not credit_band(r.get("credit_rating")))
+            out.append(f"{len(fails):,} by {label}" + (f" ({unk:,} {unknown_label})" if unk else ""))
+        else:
+            out.append(f"{len(fails):,} by {label}")
+    if seg.get("tps", TPS_OPTS[0]) == TPS_OPTS[0]:
+        n = sum(1 for r in base if is_tps(r))
+        if n:
+            out.append(f"{n:,} TPS / CTPS registered (change under More filters)")
+    if seg.get("trading_only", True):
+        n = sum(1 for r in base if r.get("trading_ok") is False)
+        if n:
+            out.append(f"{n:,} no longer trading")
+    match = [r for r in base if seg_match(r, seg, today, crm_user())]
+    tail = ""
+    if for_caller:
+        now_ = now_uk()
+        no_phone = sum(1 for r in match if not (r.get("phone") or r.get("mobile") or r.get("ho_phone")))
+        closed = sum(1 for r in match if (r.get("status") or "New") in CLOSED)
+        later = sum(1 for r in match if (r.get("status") or "New") not in CLOSED and to_date(r.get("next_action"))
+                    and not due_now(r, now_))
+        bits = [f"{no_phone:,} have no phone number" if no_phone else "",
+                f"{closed:,} are closed (won, lost, not interested, do not call)" if closed else "",
+                f"{later:,} have a call-back booked for later" if later else ""]
+        bits = [b for b in bits if b]
+        if bits:
+            tail = " The call list then leaves out: " + ", ".join(bits) + "."
+    return (f"🔍 {len(base):,} on the list in {where} · {len(match):,} match your filters."
+            + (" Left out: " + "; ".join(out) + "." if out else "")
+            + (" (Some are left out for more than one reason.)" if len(out) > 1 else "") + tail)
+
+
 def render_segment_filters(prefix: str, show_status: bool = True, defaults: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The filter panel used on Customers and the Caller. Returns the chosen filters."""
     ss = st.session_state
@@ -9528,6 +9593,9 @@ def render_segment_filters(prefix: str, show_status: bool = True, defaults: Opti
                   help="Hides firms marked dissolved, in liquidation or administration")
         p4.toggle("Missing email or phone", key=_seg_key(prefix, "gaps"))
     seg = seg_from_state(prefix)
+    why = seg_explain(seg, for_caller=not show_status)
+    if why:
+        st.caption(why)
     with st.popover("💾 Save these filters as a group"):
         nm = st.text_input("Group name", key=f"{prefix}_gname", placeholder="e.g. Cardiff 10-49 staff, lease ended")
         st.caption(seg_summary(seg))
@@ -9671,6 +9739,38 @@ def is_sat(a: Dict[str, Any]) -> bool:
 
 
 # ---------------- 🗓 Call-backs (the telesales day) ----------------
+def rang_from_hub(r: Dict[str, Any]) -> bool:
+    """Has anyone actually called them from the Hub (not just notes, edits or old-sheet history)?"""
+    return any(c.get("by") not in (None, "", "Old sheet") and c.get("outcome") not in ("Note", "Edited", "Status changed")
+               for c in calls_of(r))
+
+
+def is_import_callback(r: Dict[str, Any]) -> bool:
+    """A call-back nobody made: dated the day the record was imported, and never rung from the Hub."""
+    na = str(r.get("next_action") or "")[:10]
+    return bool(na) and na == str(r.get("created_at") or "")[:10] and r.get("source") != "Added by hand" \
+        and not rang_from_hub(r)
+
+
+def clear_callbacks(rids: List[str], note: str) -> int:
+    """Takes the call-back date off these records (they go back on the normal call list) and notes it on each."""
+    data = crm_get()
+    who, stamp = crm_user() or "Unknown", now_uk().isoformat(timespec="seconds")
+    changes = {}
+    for rid in rids:
+        r = data.get(rid)
+        if not r:
+            continue
+        rec = dict(r, next_action="", next_time="")
+        if rec.get("status") == "Call back":
+            rec["status"] = "New" if not rang_from_hub(r) else "No answer"
+        rec["calls"] = calls_of(r) + [{"at": stamp, "by": who, "outcome": "Note", "notes": note}]
+        changes[rid] = rec
+    if changes:
+        crm_save(changes, f"{note}: {len(changes)} record(s)")
+    return len(changes)
+
+
 def render_callbacks_page() -> None:
     ss = st.session_state
     data = crm_get()
@@ -9689,13 +9789,27 @@ def render_callbacks_page() -> None:
               ("🗓 Rest of this week", [r for r in open_recs if next_working_day(today) < to_date(r["next_action"]) <= week_end], "muted")]
     appts_today = sorted(((a, r) for r in data.values() if isinstance(r, dict) for a in appts_of(r)
                           if not a.get("cancelled") and str(a["at"])[:10] == today.isoformat()), key=lambda x: x[0]["at"])
-    sh_hero('Call-backs <span>&amp; today</span>', "Everyone you promised to ring, in order. Click a name to open it in"
-            " the Caller.", [(str(len(groups[0][1])), "Overdue", "active"), (str(len(groups[1][1])), "Today", ""),
+    sh_hero('Call-backs <span>&amp; today</span>', "Everyone you promised to ring, in order. Tick a name to see their"
+            " full details, call them, or take them off the list.", [(str(len(groups[0][1])), "Overdue", "active"), (str(len(groups[1][1])), "Today", ""),
                              (str(len(groups[2][1])), "Tomorrow", ""), (str(len(appts_today)), "Appointments today", "done")],
             f"{now.strftime('%A %d %B')} · {me}")
     flash()
     show_crm_error()
     st.toggle("Only my call-backs", key="cb_mine")
+    imported = [r for r in open_recs if is_import_callback(r)]
+    if imported:
+        with st.container(key="card-sh-cbclean"):
+            section_header("🧹", f"{len(imported)} call-backs came from an imported list, not a call",
+                           "Nobody's rung these yet: the date was set the day the list was uploaded. Clear them and"
+                           " they go back on the normal call list.")
+            by_day: Dict[str, int] = {}
+            for r in imported:
+                by_day[r["next_action"]] = by_day.get(r["next_action"], 0) + 1
+            st.caption(" · ".join(f"{to_date(d).strftime('%a %d %b')}: {n}" for d, n in sorted(by_day.items())))
+            if st.button(f"🧹 Clear all {len(imported)} imported call-backs", key="cb_clean", type="primary"):
+                n = clear_callbacks([r["id"] for r in imported], "Imported call-back cleared")
+                ss["sh_flash"] = f"🧹 Cleared {n} imported call-back(s). They're back on the normal call list."
+                st.rerun()
     if appts_today:
         with st.container(key="card-sh-cbap"):
             section_header("📅", "Appointments today", "Booked visits and calls")
@@ -9716,24 +9830,53 @@ def render_callbacks_page() -> None:
                                 "Contact": r.get("contact") or "", "Status": r.get("status") or "",
                                 "Last note": ((last_call(r) or {}).get("notes") or r.get("next_note") or "")[:80],
                                 "Owner": r.get("owner") or ""} for r in recs[:300]])
+            st.caption("Tick a row to see the full details, call it, or take it off the call-backs. Tick several to"
+                       " remove them together.")
             try:
-                ev = st.dataframe(df, hide_index=True, width="stretch", selection_mode="single-row", on_select="rerun",
+                ev = st.dataframe(df, hide_index=True, width="stretch", selection_mode="multi-row", on_select="rerun",
                                   key=f"cb_tbl_{gi}_{ss.get('crm_ver', 0)}", height=min(38 + 35 * len(df), 420))
             except TypeError:
-                ev = st.dataframe(df, hide_index=True, use_container_width=True, selection_mode="single-row",
+                ev = st.dataframe(df, hide_index=True, use_container_width=True, selection_mode="multi-row",
                                   on_select="rerun", key=f"cb_tbl_{gi}_{ss.get('crm_ver', 0)}")
-            rows = ev.selection.rows if ev else []
-            c1, c2 = st.columns([1, 2])
-            if rows:
-                pick = recs[rows[0]]
+            rows = [i for i in (ev.selection.rows if ev else []) if i < len(df)]
+            picked = [recs[i] for i in rows]
+            c1, c2, c3 = st.columns(3)
+            if len(picked) == 1:
+                pick = picked[0]
                 if c1.button(f"📞 Call {rec_label(pick)}", key=f"cb_go_{gi}", type="primary", **FULL_WIDTH):
                     ss["caller_rid"], ss["caller_pin"] = pick["id"], True
                     goto_view("caller")
                     st.rerun()
-            if c2.button(f"📞 Work through all {len(recs)} in the Caller", key=f"cb_all_{gi}", **FULL_WIDTH):
-                ss["caller_focus"] = [r["id"] for r in recs]
-                open_in_caller(recs[0]["id"])
-                st.rerun()
+            elif picked:
+                if c1.button(f"📞 Call these {len(picked)}", key=f"cb_gosel_{gi}", type="primary", **FULL_WIDTH):
+                    ss["caller_focus"] = [r["id"] for r in picked]
+                    open_in_caller(picked[0]["id"])
+                    st.rerun()
+            else:
+                if c1.button(f"📞 Work through all {len(recs)} in the Caller", key=f"cb_all_{gi}", **FULL_WIDTH):
+                    ss["caller_focus"] = [r["id"] for r in recs]
+                    open_in_caller(recs[0]["id"])
+                    st.rerun()
+            if picked:
+                with c2:
+                    try:
+                        pop = st.popover(f"🗑 Remove {len(picked)} from call-backs", **FULL_WIDTH)
+                    except TypeError:
+                        pop = st.popover(f"🗑 Remove {len(picked)} from call-backs")
+                with pop:
+                    st.caption("Takes the call-back date off. They stay on the customer list and go back into the"
+                               " normal call list. A note goes on each one's history.")
+                    if st.button("Yes, remove them", key=f"cb_rm_{gi}", type="primary"):
+                        n = clear_callbacks([r["id"] for r in picked], "Call-back removed")
+                        ss["sh_flash"] = f"🗑 Took {n} off the call-backs."
+                        st.rerun()
+            if len(picked) == 1:
+                det_on = ss.get("cb_detail") == picked[0]["id"]
+                if c3.button("📇 Hide details" if det_on else "📇 Full details", key=f"cb_det_{gi}", **FULL_WIDTH):
+                    ss["cb_detail"] = None if det_on else picked[0]["id"]
+                    st.rerun()
+                if det_on:
+                    render_record_editor(picked[0]["id"])
 
 
 # ---------------- 💼 Pipeline (appointments → sat → sold → installed) ----------------
