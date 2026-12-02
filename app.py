@@ -563,10 +563,21 @@ def check_password() -> bool:
         st.error("Add APP_PASSWORD under App settings → Secrets, then reload.")
         return False
 
+    users = active_hub_users()
+
     def password_entered():
         typed = st.session_state.get("password", "").encode("utf-8")
         role, who = None, ""
-        if hmac.compare_digest(typed, str(configured_password).encode("utf-8")):
+        picked = st.session_state.get("login_user") or ""
+        u = users.get(picked)
+        if u:  # The picked user: their own password if they have one, otherwise the shared APP_PASSWORD
+            ok = (hmac.compare_digest(_pw_hash(typed.decode("utf-8")), u["pw"]) if u.get("pw")
+                  else hmac.compare_digest(typed, str(configured_password).encode("utf-8")))
+            if ok:
+                role, who = "full", picked
+                st.session_state["hub_user"] = picked
+                st.session_state["hub_admin"] = u.get("role") == "Admin"
+        elif hmac.compare_digest(typed, str(configured_password).encode("utf-8")):
             role = "full"
         if not role:  # Named logins: [HUB_USERS] Name = "password" in Secrets; their name goes on every call they log
             try:
@@ -603,6 +614,8 @@ def check_password() -> bool:
         )
         with st.container(key="card-login"):
             with st.form("Credentials", border=False):
+                if users:
+                    st.selectbox("Who's signing in?", list(users), key="login_user")
                 st.text_input("Access password", type="password", key="password",
                               placeholder="Enter your password")
                 st.form_submit_button("Sign in", on_click=password_entered,
@@ -616,8 +629,6 @@ def check_password() -> bool:
     return False
 
 
-if not check_password():
-    st.stop()
 
 # ==========================================
 # 1. VERTICALS, CRMS & PITCH PLAYBOOKS
@@ -5549,6 +5560,41 @@ def render_leads_table(df: pd.DataFrame, key: str):
         return st.dataframe(df, use_container_width=True, **common)  # Older Streamlit
 
 
+# ---------------- 👥 Users (sign-in list, managed by an Admin on the Users page) ----------------
+USERS_STORE = SentLog("GITHUB_USERS_PATH", "users.json", ".sales_hub_users.json")
+DEFAULT_USERS = {"Admin": "Admin", "Dan": "Admin", "Telesales 1": "Telesales", "Telesales 2": "Telesales",
+                 "Telesales 3": "Telesales"}
+USER_ROLES = ["Admin", "Telesales"]
+
+
+def _pw_hash(pw: str) -> str:
+    return hashlib.sha256(("sw-sales-hub:" + (pw or "")).encode("utf-8")).hexdigest()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _users_saved() -> Dict[str, Any]:
+    try:
+        return USERS_STORE.load() or {}
+    except Exception:
+        return {}
+
+
+def hub_users() -> Dict[str, Dict[str, Any]]:
+    """Everyone who can sign in: {name: {role, active, pw (a hash, or "" for the shared password)}}."""
+    saved = _users_saved()
+    users = saved.get("users") if isinstance(saved.get("users"), dict) else None
+    if not users:
+        users = {n: {"role": r, "active": True, "pw": ""} for n, r in DEFAULT_USERS.items()}
+    return users
+
+
+def active_hub_users() -> Dict[str, Dict[str, Any]]:
+    return {n: u for n, u in hub_users().items() if u.get("active", True)}
+
+
+if not check_password():
+    st.stop()
+
 st.set_page_config(
     page_title=f"{APP_NAME} · Prospect Discovery & Dossiers",
     page_icon=logo_icon(),
@@ -6026,6 +6072,21 @@ with st.sidebar:
         f'<div class="pe-brand"><div class="pe-logo" style="background:none;box-shadow:none">{logo_img(40)}</div>'
         f'<div><div class="n">{APP_NAME}</div><div class="s">{APP_TAGLINE}</div></div></div>'
     )
+    _me = st.session_state.get("hub_user") or (st.session_state.get("sender_profile") or {}).get("name") or ""
+    _s1, _s2 = st.columns([1.15, 1], vertical_alignment="center")
+    _s1.caption(f"👤 Signed in as **{esc(_me)}**" if _me else "")
+    if _s2.button("Sign out", key="sb_signout", **FULL_WIDTH):
+        for _k in list(st.session_state):
+            del st.session_state[_k]
+        st.rerun()
+    if not QUICK_MODE:
+        def _sb_find() -> None:
+            q_ = (st.session_state.get("sb_find") or "").strip()
+            if q_:
+                st.session_state["find_q"], st.session_state["_goto_view"] = q_, "find"
+                st.session_state["sb_find"] = ""
+        st.text_input("🔎 Find a customer", key="sb_find", on_change=_sb_find,
+                      placeholder="Company, contact, phone or postcode, then Enter")
     # ---- Workspace switch (bookmarkable: ?view=calls) ----
     if QUICK_MODE:  # Telemarketer login: Quick add only
         st.session_state["view"] = "quick"
@@ -6034,12 +6095,15 @@ with st.sidebar:
             st.session_state["view"] = st.session_state["w_view"] = st.session_state.pop("_goto_view")
         if "view" not in st.session_state:
             st.session_state["view"] = st.query_params.get("view") if st.query_params.get("view") in (
-                "customers", "caller", "callbacks", "pipeline", "local", "overview", "prospect", "activity", "map", "deals", "dashboard") else "caller"
+                "customers", "caller", "callbacks", "pipeline", "local", "overview", "prospect", "activity", "map", "deals", "dashboard",
+                "find", "users") else "caller"
         _n_to_call = 0
-        _views = {"caller": "📞  Caller", "callbacks": "🗓  Call-backs", "customers": "📇  Customers",
+        _views = {"caller": "📞  Caller", "find": "🔎  Find a customer", "callbacks": "🗓  Call-backs", "customers": "📇  Customers",
                   "pipeline": "💼  Pipeline", "deals": "💷  Sold deals", "dashboard": "📊  Dashboard", "overview": "📈  Overview", "local": "📍  Local hit list",
                   "map": "🗺️  CRM Map",
                   "prospect": "🎯  Prospecting", "activity": "✉️  Email activity"}
+        if st.session_state.get("hub_admin"):
+            _views["users"] = "👥  Users"
         if st.session_state["view"] not in _views:
             st.session_state["view"] = "caller"
         if st.session_state.get("w_view") not in _views:
@@ -9492,10 +9556,12 @@ def render_overview_page() -> None:
             section_header("07", "Upcoming appointments", "Next 14 days")
             ups = sorted([a for a in upcoming if (_when(a["at"]) or now) <= now + timedelta(days=14)], key=lambda a: a["at"])
             if ups:
-                st.dataframe(pd.DataFrame([{"When": (_when(a["at"]) or now).strftime("%a %d %b %H:%M"), "Company": a["company"],
-                                            "Where": " ".join(x for x in (a["town"], a["postcode"]) if x),
-                                            "Type": a.get("kind") or "", "With": a.get("with") or "",
-                                            "Booked by": a.get("booked_by") or ""} for a in ups]), hide_index=True, **FULL_WIDTH)
+                st.caption("Tick a row to open the customer.")
+                clickable_rows(pd.DataFrame([{"When": (_when(a["at"]) or now).strftime("%a %d %b %H:%M"), "Company": a["company"],
+                                              "Where": " ".join(x for x in (a["town"], a["postcode"]) if x),
+                                              "Type": a.get("kind") or "", "With": a.get("with") or "",
+                                              "Booked by": a.get("booked_by") or ""} for a in ups]),
+                               [a["rid"] for a in ups], "ov_ups")
             else:
                 st.caption("No appointments in the next 14 days.")
     with t2:
@@ -10085,11 +10151,12 @@ def render_callbacks_page() -> None:
     if appts_today:
         with st.container(key="card-sh-cbap"):
             section_header("📅", "Appointments today", "Booked visits and calls")
-            st.dataframe(pd.DataFrame([{"Time": (_when(a["at"]) or now).strftime("%H:%M"), "Company": rec_label(r),
-                                        "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
-                                        "Type": a.get("kind") or "", "With": a.get("with") or "",
-                                        "Rep": a.get("rep") or "", "Booked by": a.get("booked_by") or ""}
-                                       for a, r in appts_today]), hide_index=True, **FULL_WIDTH)
+            st.caption("Tick a row to open the customer.")
+            clickable_rows(pd.DataFrame([{"Time": (_when(a["at"]) or now).strftime("%H:%M"), "Company": rec_label(r),
+                                          "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
+                                          "Type": a.get("kind") or "", "With": a.get("with") or "",
+                                          "Rep": a.get("rep") or "", "Booked by": a.get("booked_by") or ""}
+                                         for a, r in appts_today]), [r["id"] for _, r in appts_today], "cb_appts")
     for gi, (title, recs, tone) in enumerate(groups):
         recs = sorted(recs, key=lambda r: (r["next_action"], r.get("next_time") or "99", rec_label(r).lower()))
         with st.container(key=f"card-sh-cb{gi}"):
@@ -10337,12 +10404,190 @@ def render_pipeline_page() -> None:
         if not ups:
             st.caption("Nothing booked ahead.")
         else:
-            st.dataframe(pd.DataFrame([{"When": (_when(a["at"]) or now).strftime("%a %d %b %H:%M"), "Company": rec_label(r),
-                                        "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
-                                        "Type": a.get("kind") or "", "With": a.get("with") or "", "Rep": a.get("rep") or "",
-                                        "Booked by": a.get("booked_by") or "",
-                                        "Handsets": int(to_num(r.get("handsets")) or 0) or None} for a, r in ups]),
-                         hide_index=True, **FULL_WIDTH)
+            st.caption("Tick a row to open the customer.")
+            clickable_rows(pd.DataFrame([{"When": (_when(a["at"]) or now).strftime("%a %d %b %H:%M"), "Company": rec_label(r),
+                                          "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
+                                          "Type": a.get("kind") or "", "With": a.get("with") or "", "Rep": a.get("rep") or "",
+                                          "Booked by": a.get("booked_by") or "",
+                                          "Handsets": int(to_num(r.get("handsets")) or 0) or None} for a, r in ups]),
+                           [r["id"] for _, r in ups], "pl_ahead")
+
+
+
+# ---------------- 🔎 Find a customer ----------------
+def find_customers(q: str, limit: int = 200) -> List[str]:
+    """Record ids matching a company, contact, phone, email, town or postcode. Best matches first."""
+    q = (q or "").strip().lower()
+    if len(q) < 2:
+        return []
+    digits = re.sub(r"\D", "", q)
+    pcq = q.replace(" ", "").upper()
+    scored = []
+    for r in crm_get().values():
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        name = (r.get("company") or "").lower()
+        score = 0
+        if name.startswith(q):
+            score = 5
+        elif q in name:
+            score = 4
+        elif q in (r.get("contact") or "").lower() or q in (r.get("email") or "").lower():
+            score = 3
+        elif len(digits) >= 4 and any(digits in re.sub(r"\D", "", str(r.get(f) or "")) for f in ("phone", "mobile", "ho_phone")):
+            score = 3
+        elif len(pcq) >= 2 and norm_pc(r.get("postcode") or "").startswith(pcq):
+            score = 2
+        elif q in (r.get("town") or "").lower() or q in (r.get("trading_name") or "").lower():
+            score = 1
+        if score:
+            scored.append((-score, name, r["id"]))
+    scored.sort()
+    return [rid for _, _, rid in scored[:limit]]
+
+
+def open_record(rid: str) -> None:
+    """Opens a customer on the Find a customer page (from any list in the app)."""
+    ss = st.session_state
+    ss["find_rid"], ss["_goto_view"] = rid, "find"
+    ss["open_ver"] = ss.get("open_ver", 0) + 1
+
+
+def clickable_rows(df: pd.DataFrame, rids: List[str], key: str, **kw: Any) -> None:
+    """A table where ticking a row opens that customer's full record."""
+    ss = st.session_state
+    try:
+        ev = st.dataframe(df, hide_index=True, width="stretch", selection_mode="single-row", on_select="rerun",
+                          key=f"{key}_{ss.get('open_ver', 0)}", **kw)
+    except TypeError:
+        ev = st.dataframe(df, hide_index=True, use_container_width=True, selection_mode="single-row", on_select="rerun",
+                          key=f"{key}_{ss.get('open_ver', 0)}", **kw)
+    rows = ev.selection.rows if ev else []
+    if rows and rows[0] < len(rids):
+        open_record(rids[rows[0]])
+        st.rerun()
+
+
+def render_find_page() -> None:
+    ss = st.session_state
+    data = crm_get()
+    sh_hero('Find a <span>customer</span>', "Search the whole list by company, contact, phone number, email, town or"
+            " postcode, then open the full record.", [], "Search the whole list")
+    flash()
+    show_crm_error()
+    with st.container(key="card-sh-find"):
+        section_header("01", "Search", "Two letters or more. Tick a result to open it.")
+        q = st.text_input("Search", key="find_q", placeholder="e.g. Harbour Dental, 01792 123456, SA1",
+                          label_visibility="collapsed")
+        hits = find_customers(q)
+        if len(q.strip()) >= 2 and not hits:
+            st.caption("No customers match that. Try part of the name, or the last few digits of the phone number.")
+        if hits:
+            st.caption(f"{len(hits):,} match{'es' if len(hits) != 1 else ''}" + (" (showing the first 200)" if len(hits) == 200 else ""))
+            rows = []
+            for rid in hits:
+                r = data[rid]
+                nd = to_date(r.get("next_action"))
+                rows.append({"Company": rec_label(r), "Contact": r.get("contact") or "", "Phone": r.get("phone") or r.get("mobile") or "",
+                             "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
+                             "Status": r.get("status") or "New", "Lead source": lead_source_of(r),
+                             "Next action": nd.strftime("%d/%m/%Y") if nd else ""})
+            clickable_rows(pd.DataFrame(rows), hits, "find_tbl", height=min(38 + 35 * len(rows), 360))
+    rid = ss.get("find_rid")
+    r = data.get(rid) if rid else None
+    if not r:
+        return
+    with st.container(key="card-sh-findrec"):
+        section_header("02", rec_label(r), "The full record. Ring them, open them in the Caller, or edit anything below.")
+        render_html(record_card_html(r) + phone_html(r))
+        ap = next_appt(r)
+        if ap:
+            w = _when(ap.get("at"))
+            st.caption(f"📅 Appointment {w.strftime('%a %d %b at %H:%M') if w else ''} · {ap.get('kind') or ''}"
+                       f" · with {ap.get('with') or 'them'} · rep {ap.get('rep') or 'not set'} · booked by {ap.get('booked_by') or '?'}")
+        c1, c2 = st.columns(2)
+        if c1.button("📞 Open in the Caller", key=f"fd_call_{rid}", type="primary", **FULL_WIDTH,
+                     help="The full call screen with every outcome button"):
+            open_in_caller(rid)
+            st.rerun()
+        if c2.button("Close this record", key=f"fd_close_{rid}", **FULL_WIDTH):
+            ss["find_rid"] = None
+            st.rerun()
+    render_record_editor(rid)
+
+
+# ---------------- 👥 Users (Admins only) ----------------
+def users_from_table(ed: pd.DataFrame, users: Dict[str, Dict[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """Turns the Users table into {name: {role, active, pw}}, plus any problems that stop it saving."""
+    new: Dict[str, Dict[str, Any]] = {}
+    problems: List[str] = []
+    for _, row in ed.iterrows():
+        name = str(row.get("Name") or "").strip()
+        if not name or name.lower() == "nan":
+            continue
+        if name in new:
+            problems.append(f"'{name}' is in the list twice.")
+            continue
+        old = users.get(str(row.get("_orig") or "")) or {}
+        pw = ""
+        if row.get("Password") == "Own password":
+            typed = str(row.get("New password") or "").strip()
+            typed = "" if typed.lower() in ("nan", "none") else typed
+            pw = _pw_hash(typed) if typed else old.get("pw", "")
+            if not pw:
+                problems.append(f"Type a new password for {name}, or set them to the shared password.")
+        role = row.get("Role") if row.get("Role") in USER_ROLES else "Telesales"
+        active = row.get("Active")
+        new[name] = {"role": role, "active": True if active is None or active != active else bool(active), "pw": pw}
+    if not any(u["role"] == "Admin" and u["active"] for u in new.values()):
+        problems.append("Keep at least one active Admin, or nobody can manage users.")
+    return new, problems
+
+
+def render_users_page() -> None:
+    ss = st.session_state
+    sh_hero('Hub <span>users</span>', "Who can sign in. Add telesales as they join, rename the Telesales 1–3 logins,"
+            " or give someone their own password.", [], "Admins only")
+    flash()
+    if not ss.get("hub_admin"):
+        st.warning("Only an Admin can manage users.")
+        return
+    users = hub_users()
+    df = pd.DataFrame([{"_orig": n, "Name": n, "Role": u.get("role") or "Telesales", "Active": bool(u.get("active", True)),
+                        "Password": "Own password" if u.get("pw") else "Shared password", "New password": ""}
+                       for n, u in users.items()])
+    with st.container(key="card-sh-users"):
+        section_header("01", "Users", "Edit in the table, add a row at the bottom for someone new, then Save.")
+        ed = st.data_editor(df, hide_index=True, num_rows="dynamic", key=f"users_ed_{ss.get('users_ver', 0)}", **FULL_WIDTH,
+                            column_order=["Name", "Role", "Active", "Password", "New password"],
+                            column_config={
+                                "Name": st.column_config.TextColumn("Name", required=True,
+                                                                    help="Shown on the sign-in list and on every call they log"),
+                                "Role": st.column_config.SelectboxColumn("Role", options=USER_ROLES, required=True,
+                                                                         help="Admins can see this page"),
+                                "Active": st.column_config.CheckboxColumn("Active", help="Untick to stop someone signing in"),
+                                "Password": st.column_config.SelectboxColumn(
+                                    "Password", options=["Shared password", "Own password"],
+                                    help="Shared = the main APP_PASSWORD. Pick 'Own password' and type it under New password."),
+                                "New password": st.column_config.TextColumn("New password",
+                                                                            help="Only needed for 'Own password'. Leave blank to keep theirs.")})
+        st.caption("Renaming someone (e.g. Telesales 1 → Sarah) changes the sign-in list. Calls they've already logged"
+                   " keep the old name. Everyone uses the shared password unless you give them their own.")
+        if st.button("💾 Save users", type="primary", key="users_save"):
+            new, problems = users_from_table(ed, users)
+            if problems:
+                for pr in problems:
+                    st.warning(pr)
+                return
+            try:
+                USERS_STORE.apply({"users": new}, f"Users updated by {crm_user() or 'an Admin'}")
+            except Exception as exc:
+                st.error(f"Couldn't save the users ({exc}).")
+                return
+            _users_saved.clear()
+            ss["users_ver"] = ss.get("users_ver", 0) + 1
+            ss["sh_flash"] = f"👥 Saved {len(new)} user(s). Changes show on the sign-in screen straight away."
+            st.rerun()
 
 
 # ---------------- 💷 Sold deals register ----------------
@@ -11220,7 +11465,8 @@ def dispatch_sales_hub_views() -> None:
     view = st.session_state.get("view")
     pages = {"customers": render_customers_page, "caller": render_caller_page, "callbacks": render_callbacks_page,
              "pipeline": render_pipeline_page, "local": render_local_page, "overview": render_overview_page,
-             "deals": render_deals_page, "dashboard": render_dashboard_page,
+             "deals": render_deals_page, "dashboard": render_dashboard_page, "find": render_find_page,
+             "users": render_users_page,
              "map": render_map_page}
     if view not in pages:
         return
