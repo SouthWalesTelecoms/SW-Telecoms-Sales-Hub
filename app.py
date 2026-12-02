@@ -357,8 +357,96 @@ def render_html(markup: str, target=None) -> None:
     (target or st).markdown(flat, unsafe_allow_html=True)
 
 
+
+# Light mode: the same design on a white page, for anyone who finds the dark screen hard to read.
+# Variables are set on <body> so they beat the dark ones on :root; the few fixed dark colours are overridden below.
+LIGHT_CSS = """
+<style>
+body {
+  --bg: #F4F6FA; --surface: #FFFFFF; --surface-2: #F3F5F9; --surface-3: #E8ECF3;
+  --border: rgba(15, 23, 42, 0.11); --border-strong: rgba(15, 23, 42, 0.20);
+  --text: #111827; --muted: #4B5563; --faint: #6B7280;
+  --accent: #D9443A; --accent-2: #C2610C; --accent-soft: rgba(217, 68, 58, 0.10);
+  --good: #047857; --warn: #A16207; --risk: #C2410C; --bad: #DC2626;
+  color-scheme: light;
+}
+body .stApp { background: radial-gradient(1200px 500px at 85% -10%, rgba(253,186,116,.12), transparent 60%),
+  radial-gradient(900px 500px at 10% -20%, rgba(240,100,90,.08), transparent 60%), var(--bg) !important; color: var(--text); }
+body [data-testid="stSidebar"] { background: #FFFFFF !important; }
+body [data-testid="stHeader"] { background: transparent !important; }
+body .st-key-card-left, body .st-key-card-select, body .st-key-card-right, body .st-key-card-login, body .st-key-card-queue,
+body .st-key-card-call-now, body .st-key-card-call-list, body .st-key-card-call-empty,
+body .st-key-card-act-chart, body .st-key-card-act-table, body .st-key-card-act-empty,
+body div[class*="st-key-card-sh"], body .lo-kpi, body .cl-kpi, body .sh-kpi {
+  background: #FFFFFF !important; box-shadow: 0 1px 2px rgba(15,23,42,.05), 0 12px 28px -18px rgba(15,23,42,.22) !important; }
+body .stButton > button:hover, body .stDownloadButton > button:hover, body .stFormSubmitButton > button:not([kind="primary"]):hover { color: var(--accent) !important; }
+body .pe-chip.accent, body .pe-hook .h { color: var(--accent) !important; }
+/* Streamlit's own pieces, which take their colours from the dark theme */
+body [data-testid="stMarkdownContainer"], body [data-testid="stText"], body .stRadio label, body .stCheckbox label,
+body [data-testid="stExpander"] summary, body [data-testid="stExpander"] summary p, body button[role="tab"] p,
+body [data-testid="stMetricValue"], body [data-testid="stMetricLabel"] p, body [data-testid="stWidgetLabel"] { color: var(--text); }
+body [data-baseweb="select"] div, body [data-baseweb="select"] input, body [data-baseweb="input"] input,
+body [data-baseweb="textarea"] textarea, body [data-testid="stNumberInput"] input, body [data-testid="stDateInput"] input,
+body [data-testid="stTimeInput"] input { color: var(--text) !important; -webkit-text-fill-color: var(--text) !important; }
+body [data-baseweb="select"] [data-baseweb="tag"] div, body [data-baseweb="select"] [data-baseweb="tag"] span { color: #fff !important; -webkit-text-fill-color: #fff !important; }
+body [data-testid="stNumberInput"] button { background: var(--surface-2) !important; color: var(--text) !important; }
+body [data-testid="stExpander"] details { background: var(--surface) !important; border-color: var(--border) !important; }
+body [data-baseweb="popover"] > div, body [data-baseweb="popover"] ul, body [data-baseweb="menu"], body [data-testid="stPopoverBody"],
+body [data-baseweb="calendar"], body [data-baseweb="calendar"] > div { background: #FFFFFF !important; color: var(--text) !important; }
+body [data-baseweb="popover"] li, body [data-baseweb="popover"] li *, body [data-baseweb="calendar"] div,
+body [data-testid="stPopoverBody"] * { color: var(--text); }
+body [data-baseweb="popover"] li:hover, body [data-baseweb="popover"] li[aria-selected="true"] { background: var(--surface-3) !important; }
+body [data-baseweb="calendar"] [aria-selected="true"] div { color: #fff !important; }
+body [data-testid="stTooltipContent"] { background: #FFFFFF !important; color: var(--text) !important; }
+/* Newer Streamlit: text boxes, drop-downs and pickers (the box is whichever div holds the input) */
+body .stApp div[role="group"]:has(input), body .stApp div:has(> input[data-rac]), body .stApp div:has(> input[data-testid]),
+body .stApp div:has(> textarea), body [data-testid="stTextInputRootElement"] {
+  background-color: #FFFFFF !important; }
+body .stApp div[role="group"]:has(input), body [data-testid="stTextInputRootElement"], body .stApp div:has(> textarea) {
+  border-color: var(--border-strong) !important; }
+body .stApp [data-testid="stMultiSelectTagsContainer"] { background-color: transparent !important; }
+body .stApp input, body .stApp textarea { color: var(--text) !important; -webkit-text-fill-color: var(--text) !important; }
+body .stApp input::placeholder, body .stApp textarea::placeholder { color: var(--faint) !important; -webkit-text-fill-color: var(--faint) !important; }
+body .stApp div[role="group"] button, body .stApp div[role="group"] svg, body [data-testid="stTextInputRootElement"] button { color: var(--muted) !important; }
+body [role="listbox"], body [role="dialog"], body [data-testid="stPopoverBody"] { background: #FFFFFF !important; color: var(--text) !important; }
+body [role="option"], body [role="option"] * { color: var(--text) !important; }
+body [role="option"][data-focused], body [role="option"]:hover, body [role="option"][aria-selected="true"] { background: var(--surface-3) !important; }
+body [data-testid="stRadioOption"]:not([data-selected]) > div > div:first-child { background: #FFFFFF !important;
+  border: 1.5px solid var(--border-strong) !important; }
+body [data-testid="stCheckbox"]:not([data-selected]) label > div:first-of-type { background: #FFFFFF !important;
+  border: 1.5px solid var(--border-strong) !important; }
+body [data-testid="stExpander"] summary { background: var(--surface-2) !important; color: var(--text) !important; }
+body [data-testid$="InputField"] { background: #FFFFFF !important; border-color: var(--border-strong) !important; }
+body [data-testid$="InputField"] [role="spinbutton"], body [data-testid$="InputField"] span { color: var(--text) !important; }
+body [data-testid$="InputField"] svg, body [data-testid$="InputField"] button { color: var(--muted) !important; }
+body [data-testid="stAlert"] p { color: var(--text) !important; }
+/* Tables and the map are drawn in the dark theme: flip them light */
+body [data-testid="stDataFrame"] {
+  filter: invert(0.93) hue-rotate(180deg) saturate(1.2); }
+body .gdg-overlay-editor, body #portal .gdg-style, body [data-testid="stDataFrameTooltipContent"] {
+  filter: invert(0.93) hue-rotate(180deg); }
+</style>
+"""
+
+
+def light_mode() -> bool:
+    if "ui_light" in st.session_state:
+        return bool(st.session_state["ui_light"])
+    return st.query_params.get("theme") == "light"  # Sign-in page, before the switch exists
+
+
+def chart_ink(kind: str = "text") -> str:
+    """Chart label colours that read on the current background."""
+    light = light_mode()
+    return {"text": "#111827" if light else "#E7EAF3", "muted": "#4B5563" if light else "#8C98B0",
+            "grid": "#E5E7EB" if light else "#1F2A40", "domain": "#CBD5E1" if light else "#2A3550",
+            "bar": "#D9443A" if light else "#F0645A"}[kind]
+
+
 def inject_css() -> None:
     st.markdown(APP_CSS, unsafe_allow_html=True)
+    if light_mode():
+        st.markdown(LIGHT_CSS, unsafe_allow_html=True)
 
 
 def chip(text: str, tone: str = "") -> str:
@@ -5406,6 +5494,8 @@ st.set_page_config(
     page_icon=logo_icon(),
     layout="wide",
 )
+if "ui_light" not in st.session_state:
+    st.session_state["ui_light"] = st.query_params.get("theme") == "light"
 inject_css()
 
 for _k, _v in {"stat_searches": 0, "stat_firms": 0, "stat_dossiers": 0}.items():
@@ -5864,6 +5954,14 @@ for _vk, (_vbase, _vcrm) in list(st.session_state.get("custom_verticals", {}).it
 
 # ---------------- Sidebar ----------------
 with st.sidebar:
+    if st.toggle("☀️ Light mode", key="ui_light", help="A white background, for anyone who finds the dark screen hard to"
+                 " read. It's remembered in the web address, so bookmark it to keep it."):
+        if st.query_params.get("theme") != "light":
+            st.query_params["theme"] = "light"
+            st.rerun()
+    elif st.query_params.get("theme") == "light":
+        del st.query_params["theme"]
+        st.rerun()
     render_html(
         f'<div class="pe-brand"><div class="pe-logo" style="background:none;box-shadow:none">{logo_img(40)}</div>'
         f'<div><div class="n">{APP_NAME}</div><div class="s">{APP_TAGLINE}</div></div></div>'
@@ -5876,10 +5974,10 @@ with st.sidebar:
             st.session_state["view"] = st.session_state["w_view"] = st.session_state.pop("_goto_view")
         if "view" not in st.session_state:
             st.session_state["view"] = st.query_params.get("view") if st.query_params.get("view") in (
-                "customers", "caller", "callbacks", "pipeline", "local", "overview", "prospect", "activity", "map") else "caller"
+                "customers", "caller", "callbacks", "pipeline", "local", "overview", "prospect", "activity", "map", "deals", "dashboard") else "caller"
         _n_to_call = 0
         _views = {"caller": "📞  Caller", "callbacks": "🗓  Call-backs", "customers": "📇  Customers",
-                  "pipeline": "💼  Pipeline", "overview": "📈  Overview", "local": "📍  Local hit list",
+                  "pipeline": "💼  Pipeline", "deals": "💷  Sold deals", "dashboard": "📊  Dashboard", "overview": "📈  Overview", "local": "📍  Local hit list",
                   "map": "🗺️  CRM Map",
                   "prospect": "🎯  Prospecting", "activity": "✉️  Email activity"}
         if st.session_state["view"] not in _views:
@@ -6425,9 +6523,9 @@ def render_activity_page(title_html: str, colour: str, events: List[Dict[str, An
                 alt.Chart(daily).mark_bar(color=colour, cornerRadiusTopLeft=4, cornerRadiusTopRight=4, size=26)
                 .encode(
                     x=alt.X("Label:N", sort=list(daily["Label"]), title=None,
-                            axis=alt.Axis(labelAngle=0, labelColor="#8C98B0", domainColor="#2A3550", ticks=False)),
+                            axis=alt.Axis(labelAngle=0, labelColor=chart_ink("muted"), domainColor=chart_ink("domain"), ticks=False)),
                     y=alt.Y("Emails:Q", title=None,
-                            axis=alt.Axis(labelColor="#8C98B0", gridColor="#1F2A40", domain=False, ticks=False, tickMinStep=1)),
+                            axis=alt.Axis(labelColor=chart_ink("muted"), gridColor=chart_ink("grid"), domain=False, ticks=False, tickMinStep=1)),
                     tooltip=[alt.Tooltip("Label:N", title="Day"), alt.Tooltip("Emails:Q")],
                 )
                 .properties(height=220, background="transparent").configure_view(strokeWidth=0)
@@ -8057,8 +8155,8 @@ def history_html(r: Dict[str, Any], n: int = 6) -> str:
 def deal_inputs(prefix: str, rec: Dict[str, Any]) -> Dict[str, Any]:
     d = rec.get("deal") or {}
     c1, c2, c3 = st.columns(3)
-    mrr = c1.number_input("Monthly value (£)", min_value=0.0, step=5.0, value=float(to_num(d.get("mrr"))),
-                          key=f"{prefix}_mrr")
+    mrr = c1.number_input("Monthly service (£)", min_value=0.0, step=5.0, value=float(to_num(d.get("mrr"))),
+                          key=f"{prefix}_mrr", help="The customer's average monthly service charges")
     one = c2.number_input("One-off value (£)", min_value=0.0, step=50.0, value=float(to_num(d.get("one_off"))),
                           key=f"{prefix}_one")
     t0 = int(to_num(d.get("term")) or 36)
@@ -8070,8 +8168,9 @@ def deal_inputs(prefix: str, rec: Dict[str, Any]) -> Dict[str, Any]:
     inst = c5.date_input("Install date", value=to_date(d.get("install_date")), format="DD/MM/YYYY", key=f"{prefix}_inst")
     rep = rep_picker(c6, "Sold by", key=f"{prefix}_rep", value=d.get("won_by") or "")
     st.caption(f"Total contract value: **{money(mrr * term + one)}** ({money(mrr)} × {term} months + {money(one)}).")
+    extra = deal_extra_inputs(prefix, rec)
     return {"mrr": mrr, "one_off": one, "term": int(term), "won_at": won.isoformat(),
-            "install_date": inst.isoformat() if inst else "", "won_by": rep}
+            "install_date": inst.isoformat() if inst else "", "won_by": rep, **extra}
 
 
 def goto_view(view: str) -> None:
@@ -9186,9 +9285,9 @@ def render_overview_page() -> None:
                 import altair as alt
                 ch = (alt.Chart(pd.DataFrame(grid)).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
                       .encode(x=alt.X("Day:N", sort=[d.strftime("%a %d") for d in days], title=None,
-                                      axis=alt.Axis(labelAngle=0, labelColor="#8C98B0")),
-                              y=alt.Y("Calls:Q", title=None, axis=alt.Axis(labelColor="#8C98B0", gridColor="#1F2A40", tickMinStep=1)),
-                              color=alt.Color("Person:N", legend=alt.Legend(orient="top", title=None, labelColor="#E7EAF3")),
+                                      axis=alt.Axis(labelAngle=0, labelColor=chart_ink("muted"))),
+                              y=alt.Y("Calls:Q", title=None, axis=alt.Axis(labelColor=chart_ink("muted"), gridColor=chart_ink("grid"), tickMinStep=1)),
+                              color=alt.Color("Person:N", legend=alt.Legend(orient="top", title=None, labelColor=chart_ink("text"))),
                               tooltip=["Day", "Person", "Calls"])
                       .properties(height=230, background="transparent").configure_view(strokeWidth=0))
                 st.altair_chart(ch, **FULL_WIDTH)
@@ -9207,8 +9306,8 @@ def render_overview_page() -> None:
                 import altair as alt
                 ch2 = (alt.Chart(pd.DataFrame(rows)).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3, color="#F0645A")
                        .encode(x=alt.X("Month:N", sort=[m.strftime("%b %y") for m in months], title=None,
-                                       axis=alt.Axis(labelAngle=0, labelColor="#8C98B0")),
-                               y=alt.Y("Monthly revenue:Q", title=None, axis=alt.Axis(labelColor="#8C98B0", gridColor="#1F2A40", format="~s")),
+                                       axis=alt.Axis(labelAngle=0, labelColor=chart_ink("muted"))),
+                               y=alt.Y("Monthly revenue:Q", title=None, axis=alt.Axis(labelColor=chart_ink("muted"), gridColor=chart_ink("grid"), format="~s")),
                                tooltip=["Month", alt.Tooltip("Monthly revenue:Q", format=",.0f"), "Deals"])
                        .properties(height=230, background="transparent").configure_view(strokeWidth=0))
                 st.altair_chart(ch2, **FULL_WIDTH)
@@ -10091,6 +10190,457 @@ def render_pipeline_page() -> None:
                          hide_index=True, **FULL_WIDTH)
 
 
+# ---------------- 💷 Sold deals register ----------------
+DEFAULT_ORIGINS = ["MVF", "Seed AI", "Meraki AI", "Own data", "Referral", "Existing customer", "Website", "Other"]
+DEAL_TYPES = ["Lease", "Recurring", "Lease + recurring", "Outright"]
+DEAL_STAGE_LABEL = {"Won": "Sold, awaiting install", "Installed": "Installed", "Lost": "Cancelled"}
+DEAL_LABEL_STAGE = {v: k for k, v in DEAL_STAGE_LABEL.items()}
+SETTLE_OPTS = ["", "Yes", "No", "N/A"]
+
+
+def lead_origins() -> List[str]:
+    """Where deals come from: LEAD_ORIGINS in Secrets (a list), else the defaults, plus any already used on a deal."""
+    try:
+        raw = st.secrets.get("LEAD_ORIGINS") or []
+        base = [x.strip() for x in (raw.split(",") if isinstance(raw, str) else list(raw)) if str(x).strip()]
+    except Exception:
+        base = []
+    used = [str((r.get("deal") or {}).get("origin")) for r in crm_get().values()
+            if isinstance(r, dict) and (r.get("deal") or {}).get("origin")]
+    return list(dict.fromkeys((base or DEFAULT_ORIGINS) + sorted(used, key=str.lower)))
+
+
+def guess_origin(r: Dict[str, Any], origins: List[str]) -> str:
+    """The deal's lead origin, or a best guess from where the record came from (e.g. an 'MVF November.csv' upload)."""
+    d = r.get("deal") or {}
+    if d.get("origin"):
+        return str(d["origin"])
+    src = re.sub(r"[^a-z0-9]", "", f"{r.get('source') or ''} {' '.join(r.get('tags') or [])}".lower())
+    for o in sorted(origins, key=len, reverse=True):
+        key = re.sub(r"[^a-z0-9]", "", o.lower())
+        if len(key) >= 3 and key in src and o not in ("Other",):
+            return o
+    return ""
+
+
+def deal_extra_inputs(prefix: str, rec: Dict[str, Any]) -> Dict[str, Any]:
+    """The money and admin side of a sale, for the sale forms (Caller and record editor)."""
+    d = rec.get("deal") or {}
+    origins = lead_origins()
+    o0 = guess_origin(rec, origins)
+    e1, e2 = st.columns(2)
+    origin = e1.selectbox("Lead origin", [""] + origins + ([o0] if o0 and o0 not in origins else []),
+                          index=([""] + origins + ([o0] if o0 and o0 not in origins else [])).index(o0),
+                          key=f"{prefix}_origin", format_func=lambda x: x or "Pick one")
+    kind = e2.selectbox("Lease or recurring", [""] + DEAL_TYPES,
+                        index=([""] + DEAL_TYPES).index(d.get("kind")) if d.get("kind") in DEAL_TYPES else 0,
+                        key=f"{prefix}_kind", format_func=lambda x: x or "Pick one")
+    m1, m2, m3 = st.columns(3)
+    turnover = m1.number_input("Turnover (£)", min_value=0.0, step=100.0, value=float(to_num(d.get("turnover"))),
+                               key=f"{prefix}_turn", help="The deal's turnover, e.g. the lease amount funded")
+    cash = m2.number_input("Cash in deal (£)", min_value=0.0, step=50.0, value=float(to_num(d.get("cash"))),
+                           key=f"{prefix}_cash", help="What the business keeps up front from this deal")
+    margin = m3.number_input("Margin per month (£)", min_value=0.0, step=5.0, value=float(to_num(d.get("margin_pm"))),
+                             key=f"{prefix}_mgn", help="Monthly profit on the service charges")
+    return {"origin": origin, "kind": kind, "turnover": turnover, "cash": cash, "margin_pm": margin}
+
+
+def _deal_period(choice: str, today: date) -> Tuple[Optional[date], Optional[date]]:
+    if choice == "This month":
+        return today.replace(day=1), today
+    if choice == "Last month":
+        end = today.replace(day=1) - timedelta(days=1)
+        return end.replace(day=1), end
+    if choice == "This quarter":
+        return date(today.year, 3 * ((today.month - 1) // 3) + 1, 1), today
+    if choice == "This year":
+        return date(today.year, 1, 1), today
+    if choice == "Last 12 months":
+        return today - timedelta(days=365), today
+    return None, None
+
+
+def short_money(v: float) -> str:
+    """Fits the small summary circles: £135, £4.7k, £21k, £1.2m."""
+    v = float(v or 0)
+    if v >= 999_500:
+        return f"£{v / 1e6:.1f}m".replace(".0m", "m")
+    if v >= 99_500:
+        return f"{v / 1e3:.0f}k"
+    if v >= 9_950:
+        return f"£{v / 1e3:.0f}k"
+    if v >= 1_000:
+        return f"£{v / 1e3:.1f}k".replace(".0k", "k")
+    return f"£{v:.0f}"
+
+
+def render_deals_page() -> None:
+    ss = st.session_state
+    data = crm_get()
+    today = now_uk().date()
+    if not name_gate():
+        return
+    origins = lead_origins()
+    sold_all = [r for r in data.values() if isinstance(r, dict) and r.get("status") in ("Won", "Installed", "Lost")
+                and ((r.get("deal") or {}).get("won_at") or r.get("status") != "Lost")]
+    with st.container(key="card-sh-dealsf"):
+        section_header("01", "Which deals", "Pick a period and narrow it down. Every column below can be edited.")
+        f1, f2, f3 = st.columns([1, 1, 1.3])
+        period = f1.selectbox("Sold", ["This month", "Last month", "This quarter", "This year", "Last 12 months",
+                                       "All time", "Pick dates"], index=5, key="dl_period")
+        start, end = _deal_period(period, today)
+        if period == "Pick dates":
+            rng = f1.date_input("From – to", value=(today.replace(day=1), today), format="DD/MM/YYYY", key="dl_rng")
+            start, end = (rng[0], rng[1]) if isinstance(rng, (list, tuple)) and len(rng) == 2 else (None, None)
+        stages = f2.multiselect("Status", list(DEAL_STAGE_LABEL.values()),
+                                default=["Sold, awaiting install", "Installed"], key="dl_stages")
+        todo = f3.selectbox("Show", ["Everything", "Not installed yet", "Not paid out yet", "Settlements not paid",
+                                     "Missing origin or figures"], key="dl_todo")
+        g1, g2, g3 = st.columns(3)
+        sellers = g1.multiselect("Sold by", sorted({(r.get("deal") or {}).get("won_by") or "" for r in sold_all} - {""},
+                                                   key=str.lower), key="dl_by", placeholder="Everyone")
+        origin_f = g2.multiselect("Lead origin", origins + ["Not set"], key="dl_origin", placeholder="All origins")
+        kind_f = g3.multiselect("Lease or recurring", DEAL_TYPES + ["Not set"], key="dl_kind", placeholder="All types")
+    rows = []
+    for r in sold_all:
+        d = r.get("deal") or {}
+        sold = to_date(d.get("won_at"))
+        if start and (not sold or sold < start or sold > end):
+            continue
+        if DEAL_STAGE_LABEL[r["status"]] not in stages:
+            continue
+        if sellers and (d.get("won_by") or "") not in sellers:
+            continue
+        og = guess_origin(r, origins)
+        if origin_f and (og or "Not set") not in origin_f:
+            continue
+        if kind_f and (d.get("kind") or "Not set") not in kind_f:
+            continue
+        installed = r["status"] == "Installed"
+        if todo == "Not installed yet" and (installed or r["status"] == "Lost"):
+            continue
+        if todo == "Not paid out yet" and (d.get("paid_out") or r["status"] == "Lost"):
+            continue
+        if todo == "Settlements not paid" and d.get("settled") != "No":
+            continue
+        if todo == "Missing origin or figures" and og and to_num(d.get("turnover")) and to_num(d.get("mrr")):
+            continue
+        rows.append(r)
+    rows.sort(key=lambda r: str((r.get("deal") or {}).get("won_at") or ""), reverse=True)
+
+    def _row(r: Dict[str, Any]) -> Dict[str, Any]:
+        d = r.get("deal") or {}
+        return {"_rid": r["id"], "Company": rec_label(r), "Status": DEAL_STAGE_LABEL[r["status"]],
+                "Sold date": to_date(d.get("won_at")), "Sold by": d.get("won_by") or "",
+                "Lead origin": guess_origin(r, origins), "Lease or recurring": d.get("kind") or "",
+                "Turnover £": float(to_num(d.get("turnover"))) or None, "Cash in deal £": float(to_num(d.get("cash"))) or None,
+                "Monthly service £": float(to_num(d.get("mrr"))) or None,
+                "Margin / month £": float(to_num(d.get("margin_pm"))) or None,
+                "Term (months)": int(to_num(d.get("term")) or 0) or None,
+                "Install date": to_date(d.get("install_date")), "Installed": r["status"] == "Installed",
+                "Paid out": bool(d.get("paid_out")), "Settlements paid": d.get("settled") or "",
+                "Deal notes": d.get("notes") or ""}
+
+    df = pd.DataFrame([_row(r) for r in rows]) if rows else pd.DataFrame()
+    num = lambda c: float(df[c].fillna(0).sum()) if not df.empty else 0.0  # noqa: E731
+    live = df[df["Status"] != "Cancelled"] if not df.empty else df
+    lnum = lambda c: float(live[c].fillna(0).sum()) if not live.empty else 0.0  # noqa: E731
+    sh_hero('Sold <span>deals</span>', "Every sale in one list: what it's worth, where the lead came from, and whether"
+            " it's installed, paid out and settled.",
+            [(str(len(live)), "Deals", ""), (short_money(lnum("Turnover £")), "Turnover", "active"),
+             (short_money(lnum("Cash in deal £")), "Cash in deals", "done"),
+             (short_money(lnum("Margin / month £")), "Margin / month", "")],
+            period + (f" · {len(df) - len(live)} cancelled not counted" if len(df) - len(live) else ""))
+    flash()
+    show_crm_error()
+    with st.container(key="card-sh-deals"):
+        section_header("02", "The deals", "Click any cell to change it, then press Save. Tick Installed once it's in,"
+                       " Paid out once the finance company has paid.")
+        if df.empty:
+            st.caption("No sold deals match. Deals appear here when a call or appointment is marked as sold.")
+        else:
+            ed = st.data_editor(
+                df, hide_index=True, key=f"dl_ed_{ss.get('crm_ver', 0)}", **FULL_WIDTH, height=min(60 + 35 * len(df), 620),
+                column_order=[c for c in df.columns if not c.startswith("_")], disabled=["Company"],
+                column_config={
+                    "Status": st.column_config.SelectboxColumn("Status", options=list(DEAL_STAGE_LABEL.values()), required=True),
+                    "Sold date": st.column_config.DateColumn("Sold date", format="DD/MM/YYYY"),
+                    "Sold by": st.column_config.SelectboxColumn("Sold by", options=[""] + rep_names()),
+                    "Lead origin": st.column_config.SelectboxColumn("Lead origin", options=[""] + origins),
+                    "Lease or recurring": st.column_config.SelectboxColumn("Lease or recurring", options=[""] + DEAL_TYPES),
+                    "Turnover £": st.column_config.NumberColumn("Turnover £", min_value=0, format="£%.2f"),
+                    "Cash in deal £": st.column_config.NumberColumn("Cash in deal £", min_value=0, format="£%.2f"),
+                    "Monthly service £": st.column_config.NumberColumn("Monthly service £", min_value=0, format="£%.2f",
+                                                                       help="Average monthly service charges"),
+                    "Margin / month £": st.column_config.NumberColumn("Margin / month £", min_value=0, format="£%.2f"),
+                    "Term (months)": st.column_config.SelectboxColumn("Term (months)", options=DEAL_TERMS),
+                    "Install date": st.column_config.DateColumn("Install date", format="DD/MM/YYYY"),
+                    "Installed": st.column_config.CheckboxColumn("Installed"),
+                    "Paid out": st.column_config.CheckboxColumn("Paid out"),
+                    "Settlements paid": st.column_config.SelectboxColumn("Settlements paid", options=SETTLE_OPTS),
+                    "Deal notes": st.column_config.TextColumn("Deal notes", width="large")})
+            e = ed[ed["Status"] != "Cancelled"]
+            msum = lambda c: float(e[c].fillna(0).sum())  # noqa: E731
+            st.caption(f"**{len(e)} deal(s)** · Turnover **{money(msum('Turnover £'))}** · Cash in deals "
+                       f"**{money(msum('Cash in deal £'))}** · Monthly service **{money(msum('Monthly service £'))}** · "
+                       f"Margin **{money(msum('Margin / month £'))}/month** · Average monthly service "
+                       f"**{money(msum('Monthly service £') / max(1, int(e['Monthly service £'].notna().sum())))}** · "
+                       f"{int((~e['Installed']).sum())} not installed · {int((~e['Paid out']).sum())} not paid out"
+                       f" ({money(float(e.loc[~e['Paid out'] & (e['Lease or recurring'] != 'Recurring'), 'Turnover £'].fillna(0).sum()))}"
+                       " awaiting payout) · "
+                       f"{int((e['Settlements paid'] == 'No').sum())} settlement(s) unpaid")
+            b1, b2, b3 = st.columns([1.2, 1, 1])
+            if b1.button("💾 Save changes", type="primary", key="dl_save", **FULL_WIDTH):
+                n = save_deal_rows(ed, df)
+                ss["sh_flash"] = f"💾 Updated {n} deal(s)." if n else "Nothing had changed."
+                st.rerun()
+            out = ed.drop(columns=["_rid"]).copy()
+            for c in ("Installed", "Paid out"):
+                out[c] = out[c].map({True: "Y", False: "N"})
+            b2.download_button("⬇ Excel", data=_deals_xlsx(out), file_name=f"sold_deals_{today.isoformat()}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_xlsx",
+                               **FULL_WIDTH)
+            b3.download_button("⬇ CSV", data=out.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"sold_deals_{today.isoformat()}.csv", mime="text/csv", key="dl_csv", **FULL_WIDTH)
+    if not live.empty:
+        with st.container(key="card-sh-dealsby"):
+            section_header("03", "By lead origin and by seller", "Which lead sources and which people bring in the money"
+                           " (cancelled deals left out).")
+
+            def _by(col: str) -> pd.DataFrame:
+                t = live.assign(**{col: live[col].replace("", "Not set")}).groupby(col, dropna=False).agg(
+                    Deals=("Company", "count"), Turnover=("Turnover £", "sum"), Cash=("Cash in deal £", "sum"),
+                    Monthly=("Monthly service £", "sum"), Margin=("Margin / month £", "sum")).reset_index()
+                t["Avg cash / deal"] = t["Cash"] / t["Deals"]
+                return t.sort_values("Turnover", ascending=False).rename(columns={
+                    "Turnover": "Turnover £", "Cash": "Cash in deals £", "Monthly": "Monthly service £",
+                    "Margin": "Margin / month £", "Avg cash / deal": "Avg cash / deal £"})
+            money_cols = {c: st.column_config.NumberColumn(c, format="£%.0f") for c in
+                          ("Turnover £", "Cash in deals £", "Monthly service £", "Margin / month £", "Avg cash / deal £")}
+            c1, c2 = st.columns(2)
+            with c1:
+                st.dataframe(_by("Lead origin"), hide_index=True, **FULL_WIDTH, column_config=money_cols)
+            with c2:
+                st.dataframe(_by("Sold by"), hide_index=True, **FULL_WIDTH, column_config=money_cols)
+
+
+def _deals_xlsx(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, index=False, sheet_name="Sold deals")
+        ws = xw.sheets["Sold deals"]
+        for i, col in enumerate(df.columns, 1):
+            ws.column_dimensions[ws.cell(1, i).column_letter].width = max(12, min(40, len(col) + 4))
+            if col.endswith("£"):
+                for row in ws.iter_rows(min_row=2, min_col=i, max_col=i):
+                    for c in row:
+                        c.number_format = "£#,##0.00"
+            if col in ("Sold date", "Install date"):
+                for row in ws.iter_rows(min_row=2, min_col=i, max_col=i):
+                    for c in row:
+                        c.number_format = "DD/MM/YYYY"
+        ws.freeze_panes = "B2"
+    return buf.getvalue()
+
+
+def _cell_eq(a: Any, b: Any) -> bool:
+    na = lambda v: v is None or (not isinstance(v, (bool, str)) and pd.isna(v))  # noqa: E731
+    if na(a) or na(b):
+        return na(a) and na(b)
+    return a == b
+
+
+def save_deal_rows(ed: pd.DataFrame, old_df: pd.DataFrame) -> int:
+    """Writes edited rows back. Installed tick and Status keep each other in step."""
+    latest = crm_get()
+    who, stamp, today = crm_user(), now_uk().isoformat(timespec="seconds"), now_uk().date()
+    cols = [c for c in old_df.columns if not c.startswith("_") and c != "Company"]
+    changes: Dict[str, Dict[str, Any]] = {}
+    for (_, new), (_, old) in zip(ed.iterrows(), old_df.iterrows()):
+        same = all(_cell_eq(new[c], old[c]) for c in cols)
+        if same or new["_rid"] not in latest:
+            continue
+        rec = dict(latest[new["_rid"]])
+        d = dict(rec.get("deal") or {})
+        nv = lambda c: None if not isinstance(new[c], bool) and pd.isna(new[c]) else new[c]  # noqa: E731
+        stage = DEAL_LABEL_STAGE.get(nv("Status") or "", rec.get("status"))
+        if bool(new["Installed"]) != bool(old["Installed"]):  # The tick was changed: it wins
+            stage = "Installed" if new["Installed"] else ("Won" if stage == "Installed" else stage)
+        d.update({"won_at": nv("Sold date").isoformat() if nv("Sold date") else d.get("won_at", ""),
+                  "won_by": nv("Sold by") or "", "origin": nv("Lead origin") or "", "kind": nv("Lease or recurring") or "",
+                  "turnover": float(nv("Turnover £") or 0), "cash": float(nv("Cash in deal £") or 0),
+                  "mrr": float(nv("Monthly service £") or 0), "margin_pm": float(nv("Margin / month £") or 0),
+                  "term": int(nv("Term (months)") or 0), "notes": nv("Deal notes") or "",
+                  "install_date": nv("Install date").isoformat() if nv("Install date") else "",
+                  "settled": nv("Settlements paid") or ""})
+        if bool(new["Paid out"]) != bool(d.get("paid_out")):
+            d["paid_out"] = bool(new["Paid out"])
+            d["paid_out_at"] = today.isoformat() if new["Paid out"] else ""
+        if stage == "Installed" and not d.get("installed_at"):
+            d["installed_at"] = d.get("install_date") or today.isoformat()
+        if stage != "Installed":
+            d.pop("installed_at", None)
+        if stage != rec.get("status"):
+            rec["calls"] = calls_of(rec) + [{"at": stamp, "by": who, "outcome": "Status changed",
+                                             "notes": f"{rec.get('status')} → {stage}"}]
+        rec["status"], rec["deal"] = stage, d
+        changes[rec["id"]] = rec
+    if changes:
+        crm_save(changes, f"Sold deals: {len(changes)} updated")
+    return len(changes)
+
+
+# ---------------- 📊 Sales dashboard ----------------
+DASH_MEASURES = {"Cash in deals": "cash", "Turnover": "turnover", "Margin / month": "margin_pm",
+                 "Monthly service": "mrr", "Deals": "deals"}
+
+
+def _dash_frame(recs: List[Dict[str, Any]], origins: List[str]) -> pd.DataFrame:
+    rows = []
+    for r in recs:
+        d = r.get("deal") or {}
+        sold = to_date(d.get("won_at"))
+        if not sold:
+            continue
+        rows.append({"rid": r["id"], "Company": rec_label(r), "status": r.get("status"), "sold": sold,
+                     "month": sold.replace(day=1), "by": d.get("won_by") or "Not set",
+                     "origin": guess_origin(r, origins) or "Not set", "kind": d.get("kind") or "Not set",
+                     "turnover": float(to_num(d.get("turnover"))), "cash": float(to_num(d.get("cash"))),
+                     "mrr": float(to_num(d.get("mrr"))), "margin_pm": float(to_num(d.get("margin_pm"))), "deals": 1,
+                     "install": to_date(d.get("install_date")), "paid_out": bool(d.get("paid_out")),
+                     "settled": d.get("settled") or ""})
+    return pd.DataFrame(rows)
+
+
+def _dash_bar(df: pd.DataFrame, cat: str, measure: str, label: str, horizontal: bool = True,
+              cat_title: str = "") -> Any:
+    """One-colour bar chart with a hover tooltip. Bars are rounded at the data end only."""
+    import altair as alt
+    money_fmt = measure != "deals"
+    df = df.copy()
+    df["_v"] = df[measure].map(lambda v: f"£{v:,.0f}" if money_fmt else f"{v:,.0f}")
+    df["_cash"] = df["cash"].map(lambda v: f"£{v:,.0f}")
+    tip = [alt.Tooltip(f"{cat}:N", title=cat_title or cat),
+           alt.Tooltip("_v:N", title=label), alt.Tooltip("deals:Q", title="Deals")]
+    if measure != "cash":
+        tip.append(alt.Tooltip("_cash:N", title="Cash in deals"))
+    axis_v = alt.Axis(labelColor=chart_ink("muted"), gridColor=chart_ink("grid"), domain=False, ticks=False,
+                      labelExpr="'£' + format(datum.value, ',.0f')" if money_fmt else "format(datum.value, ',.0f')",
+                      tickMinStep=1, labelFontSize=11)
+    if horizontal:
+        n = max(1, len(df))
+        return alt.Chart(df).mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4, size=18,
+                                      color=chart_ink("bar")).encode(
+            y=alt.Y(f"{cat}:N", sort="-x", title=None,
+                    axis=alt.Axis(labelColor=chart_ink("text"), domain=False, ticks=False, labelFontSize=12, labelLimit=160)),
+            x=alt.X(f"{measure}:Q", title=None, axis=axis_v), tooltip=tip,
+        ).properties(height=max(120, 34 * n)).configure_view(stroke=None).configure(background="transparent")
+    return alt.Chart(df).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, color=chart_ink("bar")).encode(
+        x=alt.X(f"{cat}:O", title=None, sort=None, scale=alt.Scale(paddingInner=0.35),
+                axis=alt.Axis(labelColor=chart_ink("muted"), domainColor=chart_ink("domain"), ticks=False, labelAngle=0,
+                              labelFontSize=11)),
+        y=alt.Y(f"{measure}:Q", title=None, axis=axis_v), tooltip=tip,
+    ).properties(height=280).configure_view(stroke=None).configure(background="transparent")
+
+
+def render_dashboard_page() -> None:
+    data = crm_get()
+    today = now_uk().date()
+    origins = lead_origins()
+    all_df = _dash_frame([r for r in data.values() if isinstance(r, dict) and r.get("status") in ("Won", "Installed")],
+                         origins)
+    with st.container(key="card-sh-dashf"):
+        f1, f2, f3 = st.columns([1, 1, 1.2])
+        period = f1.selectbox("Period", ["This month", "Last month", "This quarter", "This year", "Last 12 months",
+                                         "All time"], index=4, key="db_period")
+        measure_lbl = f2.selectbox("Chart", list(DASH_MEASURES), key="db_measure",
+                                   help="What the bars measure on all three charts")
+        sellers = f3.multiselect("Sold by", sorted(all_df["by"].unique()) if not all_df.empty else [], key="db_by",
+                                 placeholder="Everyone")
+    start, end = _deal_period(period, today)
+    df = all_df
+    if not df.empty:
+        if start:
+            df = df[(df["sold"] >= start) & (df["sold"] <= end)]
+        if sellers:
+            df = df[df["by"].isin(sellers)]
+    tot = (lambda c: float(df[c].sum())) if not df.empty else (lambda c: 0.0)
+    n = len(df)
+    sh_hero('Sales <span>dashboard</span>', "Sold deals at a glance: what's coming in, where it's coming from, and"
+            " what still needs doing. Cancelled deals are left out.",
+            [], period)
+    if all_df.empty:
+        st.info("No sold deals yet. They appear here when a call or appointment is marked as sold.")
+        return
+    kpis([(money(tot("turnover")), "Turnover", f"{n} deal(s)", "#60A5FA"),
+          (money(tot("cash")), "Cash in deals", f"{money(tot('cash') / n) if n else '£0'} average per deal", "#34D399"),
+          (money(tot("margin_pm")) + "/mo", "Margin per month", f"{money(tot('margin_pm') * 12)} a year", "#FBBF24"),
+          (money(tot("mrr")) + "/mo", "Monthly service", f"{money(tot('mrr') / max(1, int((df['mrr'] > 0).sum())))} average"
+           if n else "", "#A78BFA")], 4)
+    # Admin still to do, across ALL open deals (not just this period): money waiting to land
+    open_df = all_df if not sellers else all_df[all_df["by"].isin(sellers)]
+    not_inst = open_df[open_df["status"] == "Won"]
+    late_inst = not_inst[not_inst["sold"] <= today - timedelta(days=14)]
+    # Waiting on the finance company: not paid out yet (pure recurring deals have no payout)
+    not_paid = open_df[~open_df["paid_out"] & (open_df["kind"] != "Recurring")]
+    unsettled = open_df[open_df["settled"] == "No"]
+    kpis([(f"⏳ {len(not_inst)}", "Awaiting install", f"{len(late_inst)} sold over 2 weeks ago", "#FBBF24"),
+          (f"💷 {money(float(not_paid['turnover'].sum()))}", "Awaiting payout",
+           f"{len(not_paid)} deal(s) · {money(float(not_paid['cash'].sum()))} cash in them", "#FB923C"),
+          (f"⚠️ {len(unsettled)}", "Settlements unpaid", "marked 'No' on the deal", "#F87171"),
+          (f"✅ {int((open_df['status'] == 'Installed').sum())}", "Installed", "all time", "#34D399")], 4)
+    measure = DASH_MEASURES[measure_lbl]
+    with st.container(key="card-sh-dash1"):
+        section_header("01", f"{measure_lbl} by month", "Hover over a bar for the figures. Last 12 months for the"
+                       " chosen people, whatever the period above.")
+        m0 = (today.replace(day=1) - timedelta(days=330)).replace(day=1)
+        mdf = open_df[open_df["sold"] >= m0]
+        months = pd.date_range(m0, today.replace(day=1), freq="MS")
+        bym = mdf.groupby("month")[["turnover", "cash", "mrr", "margin_pm", "deals"]].sum() if not mdf.empty else pd.DataFrame()
+        bym = bym.reindex([m.date() for m in months], fill_value=0).reset_index().rename(columns={"index": "month"})
+        bym["month"] = pd.to_datetime(bym["month"]).dt.strftime("%b %y")
+        st.altair_chart(_dash_bar(bym, "month", measure, measure_lbl, horizontal=False, cat_title="Month"), **FULL_WIDTH)
+    if df.empty:
+        st.caption(f"No deals in '{period.lower()}' for the breakdowns. Try a longer period.")
+        return
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        with st.container(key="card-sh-dash2"):
+            section_header("02", f"{measure_lbl} by lead origin", "Which lead sources pay best")
+            g = df.groupby("origin")[["turnover", "cash", "mrr", "margin_pm", "deals"]].sum().reset_index()
+            st.altair_chart(_dash_bar(g, "origin", measure, measure_lbl, cat_title="Lead origin"), **FULL_WIDTH)
+    with c2:
+        with st.container(key="card-sh-dash3"):
+            section_header("03", f"{measure_lbl} by seller", "Who's bringing it in")
+            g = df.groupby("by")[["turnover", "cash", "mrr", "margin_pm", "deals"]].sum().reset_index()
+            st.altair_chart(_dash_bar(g, "by", measure, measure_lbl, cat_title="Sold by"), **FULL_WIDTH)
+    with st.container(key="card-sh-dash4"):
+        section_header("04", "Needs attention", "Sold over 2 weeks ago and not installed, installed but not paid out,"
+                       " or a settlement not paid.")
+        att = []
+        for _, x in open_df.iterrows():
+            why = []
+            if x["status"] == "Won" and x["sold"] <= today - timedelta(days=14):
+                why.append(f"Not installed ({(today - x['sold']).days} days since sold)")
+            if x["status"] == "Installed" and not x["paid_out"]:
+                why.append("Installed, not paid out")
+            if x["settled"] == "No":
+                why.append("Settlement not paid")
+            if why:
+                att.append({"Company": x["Company"], "Sold": x["sold"], "Sold by": x["by"], "Turnover £": x["turnover"] or None,
+                            "Cash £": x["cash"] or None, "What's outstanding": " · ".join(why)})
+        if att:
+            st.dataframe(pd.DataFrame(att).sort_values("Sold"), hide_index=True, **FULL_WIDTH,
+                         column_config={"Sold": st.column_config.DateColumn("Sold", format="DD/MM/YYYY"),
+                                        "Turnover £": st.column_config.NumberColumn("Turnover £", format="£%.0f"),
+                                        "Cash £": st.column_config.NumberColumn("Cash £", format="£%.0f")})
+            if st.button("💷 Open the Sold deals list to update them", key="db_to_deals"):
+                goto_view("deals")
+                st.rerun()
+        else:
+            st.caption("Nothing outstanding. 👏")
+
+
 # ---------------- 📈 Funnel numbers for the Overview ----------------
 def funnel_stats(recs: List[Dict[str, Any]], start: date) -> Dict[str, Any]:
     """Booked (by the date it was booked), sat (by appointment date), sold (by sold date), installed (by install date)."""
@@ -10134,8 +10684,8 @@ def render_funnel(recs: List[Dict[str, Any]], start: date, period: str) -> None:
                 [("Booked", nb), ("Sat", ns), ("Sold", nsold), ("Installed", len(f["installed"]))])])
             ch = (alt.Chart(fd).mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4, color="#F0645A")
                   .encode(y=alt.Y("Stage:N", sort=["Booked", "Sat", "Sold", "Installed"], title=None,
-                                  axis=alt.Axis(labelColor="#E7EAF3")),
-                          x=alt.X("Count:Q", title=None, axis=alt.Axis(labelColor="#8C98B0", gridColor="#1F2A40", tickMinStep=1)),
+                                  axis=alt.Axis(labelColor=chart_ink("text"))),
+                          x=alt.X("Count:Q", title=None, axis=alt.Axis(labelColor=chart_ink("muted"), gridColor=chart_ink("grid"), tickMinStep=1)),
                           tooltip=["Stage", "Count"])
                   .properties(height=150, background="transparent").configure_view(strokeWidth=0))
             st.altair_chart(ch, **FULL_WIDTH)
@@ -10470,10 +11020,11 @@ def dispatch_sales_hub_views() -> None:
     view = st.session_state.get("view")
     pages = {"customers": render_customers_page, "caller": render_caller_page, "callbacks": render_callbacks_page,
              "pipeline": render_pipeline_page, "local": render_local_page, "overview": render_overview_page,
+             "deals": render_deals_page, "dashboard": render_dashboard_page,
              "map": render_map_page}
     if view not in pages:
         return
-    render_html(SH_CSS + CALL_CSS)
+    render_html(SH_CSS + CALL_CSS + (LIGHT_CSS if light_mode() else ""))
     render_zoho_pending()
     pages[view]()
     data = crm_get()
