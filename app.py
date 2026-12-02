@@ -118,14 +118,17 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
 textarea { font-family: 'Inter', sans-serif !important; font-size: 0.9rem !important; line-height: 1.55 !important; }
 
 /* ---------- Buttons ---------- */
-.stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
+.stButton > button, .stDownloadButton > button, .stFormSubmitButton > button,
+[data-testid="stBaseButton-secondary"], [data-testid="stPopover"] button {
   border-radius: 10px !important; font-weight: 600 !important; padding: 0.55rem 1.1rem !important;
   border: 1px solid var(--border-strong) !important; background: var(--surface-2) !important;
   color: var(--text) !important; transition: all .15s ease;
 }
-.stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {
+.stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover,
+[data-testid="stBaseButton-secondary"]:hover, [data-testid="stPopover"] button:hover {
   border-color: var(--accent) !important; color: #fff !important; transform: translateY(-1px);
 }
+[data-testid="stBaseButton-secondary"] p, [data-testid="stPopover"] button p { color: inherit !important; }
 .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"],
 .stFormSubmitButton > button[kind="primary"], .stFormSubmitButton > button,
 [data-testid="stBaseButton-primary"] {
@@ -374,12 +377,15 @@ body .stApp { background: radial-gradient(1200px 500px at 85% -10%, rgba(253,186
   radial-gradient(900px 500px at 10% -20%, rgba(240,100,90,.08), transparent 60%), var(--bg) !important; color: var(--text); }
 body [data-testid="stSidebar"] { background: #FFFFFF !important; }
 body [data-testid="stHeader"] { background: transparent !important; }
+body [data-testid="stSidebarHeader"] button, body [data-testid="stSidebarHeader"] span, body [data-testid="stExpandSidebarButton"],
+body [data-testid="stExpandSidebarButton"] span { color: var(--muted) !important; }
 body .st-key-card-left, body .st-key-card-select, body .st-key-card-right, body .st-key-card-login, body .st-key-card-queue,
 body .st-key-card-call-now, body .st-key-card-call-list, body .st-key-card-call-empty,
 body .st-key-card-act-chart, body .st-key-card-act-table, body .st-key-card-act-empty,
 body div[class*="st-key-card-sh"], body .lo-kpi, body .cl-kpi, body .sh-kpi {
   background: #FFFFFF !important; box-shadow: 0 1px 2px rgba(15,23,42,.05), 0 12px 28px -18px rgba(15,23,42,.22) !important; }
-body .stButton > button:hover, body .stDownloadButton > button:hover, body .stFormSubmitButton > button:not([kind="primary"]):hover { color: var(--accent) !important; }
+body .stButton > button:hover, body .stDownloadButton > button:hover, body .stFormSubmitButton > button:not([kind="primary"]):hover,
+body [data-testid="stBaseButton-secondary"]:hover, body [data-testid="stPopover"] button:hover { color: var(--accent) !important; }
 body .pe-chip.accent, body .pe-hook .h { color: var(--accent) !important; }
 /* Streamlit's own pieces, which take their colours from the dark theme */
 body [data-testid="stMarkdownContainer"], body [data-testid="stText"], body .stRadio label, body .stCheckbox label,
