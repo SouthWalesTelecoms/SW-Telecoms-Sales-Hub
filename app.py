@@ -4470,6 +4470,26 @@ class ZohoError(RuntimeError):
     pass
 
 
+class ZohoMaincommsBlock(ZohoError):
+    """A change to a Maincomms lead. Those belong to the Maincoms Hub, so it's never sent to Zoho."""
+
+
+# Maincomms leads in Zoho belong to the Maincoms Hub. This app never lists, searches or changes them.
+MAINCOMMS_SOURCE = "Maincomms"
+_LEADS_COQL_RE = re.compile(r"^\s*select\s+(?P<cols>.+?)\s+from\s+leads\b(?:\s+where\s+(?P<where>.+?))?"
+                            r"(?P<tail>\s+(?:group\s+by|order\s+by|limit)\b.*)?\s*$", re.I | re.S)
+
+
+def hide_maincomms(query: str) -> str:
+    """Adds 'not a Maincomms lead' to any Leads search. Other modules are left as they are."""
+    m = _LEADS_COQL_RE.match(query or "")
+    if not m:
+        return query
+    cond = f"(Lead_Source != '{MAINCOMMS_SOURCE}' or Lead_Source is null)"
+    where = f"(({m.group('where')}) and {cond})" if m.group("where") else cond
+    return f"select {m.group('cols')} from Leads where {where}{m.group('tail') or ''}"
+
+
 class ZohoCRM:
     """Minimal Zoho CRM v8 client using a Self Client refresh token (EU data centre by default)."""
 
@@ -4541,6 +4561,40 @@ class ZohoCRM:
         return data["access_token"]
 
     def _request(self, method: str, path: str, **kwargs) -> Optional[Dict[str, Any]]:
+        """Every Zoho call goes through here: Maincomms leads are hidden from searches and never changed."""
+        m, p = method.upper(), path.split("?")[0].rstrip("/")
+        if p == "/crm/v8/coql" and m == "POST":
+            kwargs["json"] = dict(kwargs.get("json") or {},
+                                  select_query=hide_maincomms((kwargs.get("json") or {}).get("select_query", "")))
+        elif m != "GET":
+            hit = re.fullmatch(r"/crm/v8/Leads/(\d+)(/[\w/]+)?", p)
+            if hit:
+                self.refuse_maincomms([hit.group(1)])
+            elif p == "/crm/v8/Leads" and m == "PUT":
+                self.refuse_maincomms([str(r.get("id") or "") for r in (kwargs.get("json") or {}).get("data") or []])
+        return self._raw_request(method, path, **kwargs)
+
+    def refuse_maincomms(self, ids: List[str]) -> None:
+        """Raises ZohoMaincommsBlock if any of these leads is a Maincomms lead (checked once per lead per session)."""
+        ids = [str(i) for i in ids if str(i).isdigit()]
+        seen = st.session_state.setdefault("zoho_not_maincomms", set())
+        todo = [i for i in ids if i not in seen]
+        for k in range(0, len(todo), 50):
+            chunk = todo[k:k + 50]
+            body = self._raw_request("POST", "/crm/v8/coql", json={"select_query":
+                f"select id from Leads where (id in ({', '.join(chunk)}) and Lead_Source = '{MAINCOMMS_SOURCE}') limit 0, 50"})
+            if (body or {}).get("data"):
+                raise ZohoMaincommsBlock("That's a Maincomms lead in Zoho, so this app leaves it alone.")
+            seen.update(chunk)
+
+    def maincomms_match(self, conds: List[str]) -> bool:
+        """Is there a Maincomms lead matching any of these COQL conditions? (Read-only check.)"""
+        if not conds:
+            return False
+        q = f"select id from Leads where ({_either(conds)} and Lead_Source = '{MAINCOMMS_SOURCE}') limit 0, 1"
+        return bool((self._raw_request("POST", "/crm/v8/coql", json={"select_query": q}) or {}).get("data"))
+
+    def _raw_request(self, method: str, path: str, **kwargs) -> Optional[Dict[str, Any]]:
         for attempt in (0, 1):
             headers = {"Authorization": f"Zoho-oauthtoken {self._token(force=attempt == 1)}"}
             try:
@@ -7971,7 +8025,7 @@ def log_outcome(rid: str, outcome: str, notes: str = "", next_action: Optional[d
         if not ok:
             rec["zoho_pending"] = (rec.get("zoho_pending") or []) + [
                 {"appt": rec["appointments"][-1], "notes": notes.strip(), "error": msg}]
-        st.session_state["sh_flash_zoho"] = (f"✅ {esc(msg)}" if ok else
+        st.session_state["sh_flash_zoho"] = (f"{'ℹ️' if msg.startswith('Not sent') else '✅'} {esc(msg)}" if ok else
                                              f"⚠️ Not sent to Zoho yet ({esc(msg)}). It's saved here and will try again:"
                                              " look for 'Send to Zoho' at the top of the page.")
     crm_save({rid: rec}, f"{outcome}: {rec_label(rec)}")
@@ -10750,6 +10804,20 @@ def _phone_variants(*nums: str) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+def zoho_match_conds(rec: Dict[str, Any]) -> List[str]:
+    names = [n for n in dict.fromkeys([rec.get("company") or "", rec.get("trading_name") or ""]) if n.strip()]
+    conds = []
+    if names:
+        conds.append(f"Company in ({', '.join(_q(n) for n in names)})")
+    if rec.get("email"):
+        conds.append(f"Email = {_q(rec['email'])}")
+    phones = _phone_variants(rec.get("phone") or "", rec.get("mobile") or "")
+    if phones:
+        conds.append(f"Phone in ({', '.join(_q(p) for p in phones)})")
+        conds.append(f"Mobile in ({', '.join(_q(p) for p in phones)})")
+    return conds
+
+
 def zoho_find_for(rec: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
     """(module, id, name) of this firm in Zoho: a lead by name, email or phone, else a customer account by name."""
     names = [n for n in dict.fromkeys([rec.get("company") or "", rec.get("trading_name") or ""]) if n.strip()]
@@ -10833,6 +10901,9 @@ def zoho_send_appt(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tup
             hit = zoho_find_for(rec)
             if hit:
                 module, zid, _nm = hit
+            elif ZOHO.maincomms_match(zoho_match_conds(rec)):
+                return True, ("Not sent to Zoho: this business is a Maincomms lead there, so it's left with Maincomms."
+                              " The appointment is saved here as normal.")
         if module == "Accounts" and zid:
             ZOHO.add_note(str(zid), title, body, module="Accounts")
             what = "Sent to Zoho: they're already a customer, so it's a note on their account."
@@ -10850,6 +10921,8 @@ def zoho_send_appt(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tup
         rec["zoho_id"], rec["zoho_module"] = str(zid), module
         rec["zoho_sent_at"] = now_uk().isoformat(timespec="seconds")
         return True, what
+    except ZohoMaincommsBlock:
+        return True, "Not sent to Zoho: this business is a Maincomms lead there, so it's left with Maincomms."
     except ZohoError as exc:
         return False, str(exc)
     except Exception as exc:  # Network trouble: try again later
