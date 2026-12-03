@@ -7101,6 +7101,18 @@ div[class*="st-key-card-sh"] { background: linear-gradient(180deg, rgba(22,31,51
 .sh-kpi .v { font-size: 1.6rem; font-weight: 800; letter-spacing: -.02em; color: var(--text); line-height: 1.1; }
 .sh-kpi .l { font-size: .72rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: .06em; margin-top: 6px; }
 .sh-kpi .f { font-size: .76rem; color: var(--faint); margin-top: 6px; }
+div[class*="st-key-ovt-"] { position: relative; }
+div[class*="st-key-ovt-"] .sh-kpi { margin-bottom: 12px; transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
+div[class*="st-key-ovt-"]:hover .sh-kpi { transform: translateY(-2px); border-color: var(--c) !important;
+  box-shadow: 0 10px 24px -14px rgba(0,0,0,.45); }
+.sh-kpi.on { border-color: var(--c) !important; box-shadow: 0 0 0 2px var(--c) inset; }
+.sh-kpi .go { font-size: .72rem; font-weight: 700; color: var(--c); margin-top: 8px; opacity: .8; letter-spacing: .03em; filter: brightness(.85); }
+div[class*="st-key-ovt-"]:hover .sh-kpi .go, .sh-kpi.on .go { opacity: 1; }
+div[class*="st-key-ovt-"] > div[class*="st-key-ovb-"] { position: absolute !important; top: 0; left: 0; right: 0; bottom: 12px;
+  width: auto !important; height: auto !important; z-index: 3; margin: 0 !important; }
+div[class*="st-key-ovb-"] .stButton, div[class*="st-key-ovb-"] .stButton > div, div[class*="st-key-ovb-"] button {
+  width: 100% !important; height: 100% !important; min-height: 0 !important; }
+div[class*="st-key-ovb-"] button { opacity: 0 !important; cursor: pointer; padding: 0 !important; border: 0 !important; }
 .sh-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px 0; }
 .sh-line { font-size: .86rem; color: var(--muted); margin: 3px 0; }
 .sh-line b { color: var(--text); font-weight: 600; }
@@ -9476,14 +9488,36 @@ def render_overview_page() -> None:
     upcoming = [a for a in appts if not a.get("cancelled") and (_when(a.get("at")) or datetime.min.replace(tzinfo=UK_TZ)) >= now - timedelta(hours=2)]
     conv = (len(won_p) / len(booked_p) * 100) if booked_p else None
 
-    kpis([(f"{len(calls_p):,}", "Calls", period.lower(), "#60A5FA"),
-          (f"{len(booked_p):,}", "Appointments booked", f"{len(upcoming)} coming up", "#34D399"),
-          (f"{len(won_p):,}", "Deals won", (f"{conv:.0f}% of appointments" if conv is not None else period.lower()), "#F0645A"),
-          (money(mrr_p), "New monthly revenue", f"{money(tcv_p)} total contract value", "#FBBF24")], 4)
-    kpis([(money(ongoing), "Ongoing monthly revenue", f"{len(live)} live contract(s)", "#FBBF24"),
-          (money(ongoing * 12), "Annual run rate", "ongoing × 12", "#FBBF24"),
-          (money(one_p), "One-off value", period.lower(), "#A78BFA"),
-          (f"{len(open_pipe):,}", "Open pipeline", f"{len(recs):,} on the list", "#60A5FA")], 4)
+    kpi_tiles([("calls", f"{len(calls_p):,}", "Calls", period.lower(), "#60A5FA"),
+               ("booked", f"{len(booked_p):,}", "Appointments booked", f"{len(upcoming)} coming up", "#34D399"),
+               ("won", f"{len(won_p):,}", "Deals won", (f"{conv:.0f}% of appointments" if conv is not None else period.lower()), "#F0645A"),
+               ("mrr", money(mrr_p), "New monthly revenue", f"{money(tcv_p)} total contract value", "#FBBF24")], 4, "top")
+    kpi_tiles([("ongoing", money(ongoing), "Ongoing monthly revenue", f"{len(live)} live contract(s)", "#FBBF24"),
+               ("arr", money(ongoing * 12), "Annual run rate", "ongoing × 12", "#FBBF24"),
+               ("oneoff", money(one_p), "One-off value", period.lower(), "#A78BFA"),
+               ("open", f"{len(open_pipe):,}", "Open pipeline", f"{len(recs):,} on the list", "#60A5FA")], 4, "top")
+    if (st.session_state.get("ov_drill") or "").startswith("top:"):
+        _calls = sorted(calls_p, key=lambda c: str(c.get("at") or ""), reverse=True)
+        _cdf = pd.DataFrame([{"When": (_when(c.get("at")).strftime("%a %d %b %H:%M") if _when(c.get("at")) else ""),
+                              "Company": c["company"], "Outcome": c.get("outcome") or "", "By": c.get("by") or "",
+                              "Note": (c.get("note") or "")[:120]} for c in _calls])
+        _byid = {r["id"]: r for r in recs}
+        _bk = sorted([(a, _byid[a["rid"]]) for a in booked_p if a.get("rid") in _byid],
+                     key=lambda ar: str(ar[0].get("booked_at") or ""), reverse=True)
+        _won = sorted(won_p, key=lambda r: str((r.get("deal") or {}).get("won_at") or ""), reverse=True)
+        _live_df, _live_ids = drill_rec_rows([r for r, _ in live])
+        if not _live_df.empty:
+            _live_df.insert(4, "Ends", [e for _, e in live])
+        _open = sorted(open_pipe, key=lambda r: ((r.get("status") or "New") == "New", rec_label(r).lower()))
+        render_drill("top", {
+            "calls": (f"Calls · {period.lower()}", (_cdf, [c["rid"] for c in _calls])),
+            "booked": (f"Appointments booked · {period.lower()}", drill_appt_rows(_bk)),
+            "won": (f"Deals won · {period.lower()}", drill_rec_rows(_won)),
+            "mrr": (f"Deals won · {period.lower()}", drill_rec_rows(_won)),
+            "ongoing": ("Live contracts", (_live_df, _live_ids)),
+            "arr": ("Live contracts", (_live_df, _live_ids)),
+            "oneoff": (f"Deals won · {period.lower()}", drill_rec_rows(_won)),
+            "open": ("Open pipeline", drill_rec_rows(_open))})
 
     c1, c2 = st.columns(2)
     with c1:
@@ -9533,7 +9567,9 @@ def render_overview_page() -> None:
     with st.container(key="card-sh-pipe"):
         section_header("03", "Pipeline", "Where every customer on the list sits now")
         counts = {s_: sum(1 for r in recs if (r.get("status") or "New") == s_) for s_ in PIPELINE}
-        kpis([(f"{counts[s_]:,}", s_, "", "") for s_ in PIPELINE], 5)
+        kpi_tiles([(re.sub(r"\W", "", s_.lower()), f"{counts[s_]:,}", s_, "", "") for s_ in PIPELINE], 5, "pipe")
+        render_drill("pipe", {re.sub(r"\W", "", s_.lower()): (f"Pipeline · {s_}", drill_rec_rows(sorted(
+            [r for r in recs if (r.get("status") or "New") == s_], key=lambda r: rec_label(r).lower()))) for s_ in PIPELINE})
 
     with st.container(key="card-sh-team"):
         section_header("04", "Team", f"Who did what · {period.lower()}")
@@ -11109,6 +11145,80 @@ def render_dashboard_page() -> None:
             st.caption("Nothing outstanding. 👏")
 
 
+# ---------------- Clickable figure tiles (Overview) ----------------
+def kpi_tiles(items: List[Tuple[str, str, str, str, str]], n: int, group: str) -> None:
+    """Like kpis(), but each tile can be clicked to show the records behind it.
+    items: (key, value, label, footnote, colour). Clicking the open tile again closes it."""
+    ss = st.session_state
+    open_now = ss.get("ov_drill")
+    cols = st.columns(n, gap="small")
+    for i, (k, v, lbl, f, c) in enumerate(items):
+        with cols[i % n]:
+            with st.container(key=f"ovt-{group}-{k}"):
+                on = open_now == f"{group}:{k}"
+                render_html(f'<div class="sh-kpi sh-kpi-click{" on" if on else ""}" style="--c:{c or "var(--accent)"}">'
+                            f'<div class="v">{esc(v)}</div><div class="l">{esc(lbl)}</div>'
+                            + (f'<div class="f">{esc(f)}</div>' if f else "") +
+                            f'<div class="go">{"▲ Hide" if on else "View ▸"}</div></div>')
+                if st.button(f"Show {lbl}", key=f"ovb-{group}-{k}"):
+                    ss["ov_drill"] = None if on else f"{group}:{k}"
+                    st.rerun()
+
+
+def drill_rec_rows(recs: List[Dict[str, Any]]) -> Tuple[pd.DataFrame, List[str]]:
+    rows = []
+    for r in recs:
+        d = r.get("deal") or {}
+        mrr, one, term, tcv = deal_values(r)
+        rows.append({"Company": rec_label(r), "Status": r.get("status") or "New",
+                     "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
+                     "Sold": to_date(d.get("won_at")), "Sold by": d.get("won_by") or "",
+                     "Installed": to_date(d.get("installed_at") or d.get("install_date")),
+                     "Monthly £": mrr or None, "One-off £": one or None, "Total value £": tcv or None,
+                     "Lead source": lead_source_of(r)})
+    return pd.DataFrame(rows), [r["id"] for r in recs]
+
+
+def drill_appt_rows(pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]]) -> Tuple[pd.DataFrame, List[str]]:
+    rows = []
+    for a, r in pairs:
+        w, b = _when(a.get("at")), _when(a.get("booked_at"))
+        rows.append({"Appointment": w.strftime("%a %d %b %H:%M") if w else "", "Company": rec_label(r),
+                     "Where": " ".join(x for x in (r.get("town"), r.get("postcode")) if x),
+                     "Type": a.get("kind") or "", "Booked by": a.get("booked_by") or "", "Rep": a.get("rep") or "",
+                     "Booked on": b.strftime("%d/%m/%Y") if b else str(a.get("booked_at") or "")[:10],
+                     "Sat": "Yes" if is_sat(a) else ("Cancelled" if a.get("cancelled") else ""),
+                     "Status now": r.get("status") or "New"})
+    return pd.DataFrame(rows), [r["id"] for _, r in pairs]
+
+
+def render_drill(group: str, sources: Dict[str, Tuple[str, Any]]) -> None:
+    """Shows the records behind the open tile of this group. sources: key -> (title, (DataFrame, ids))."""
+    ss = st.session_state
+    k = (ss.get("ov_drill") or "").split(":", 1)
+    if len(k) != 2 or k[0] != group or k[1] not in sources:
+        return
+    title, (df, ids) = sources[k[1]]
+    with st.container(key=f"card-sh-drill-{group}"):
+        h1, h2 = st.columns([4, 1], vertical_alignment="center")
+        h1.markdown(f"**📋 {esc(title)}** · {len(ids):,}")
+        if h2.button("✕ Close", key=f"ovx-{group}", **FULL_WIDTH):
+            ss["ov_drill"] = None
+            st.rerun()
+        if df.empty:
+            st.caption("Nothing here for this period.")
+            return
+        df = df.replace("", None).dropna(axis=1, how="all").fillna("")
+        for c_ in df.columns:
+            if c_.endswith("£"):
+                df[c_] = [f"£{float(x):,.0f}" if str(x).strip() not in ("", "None", "nan") else "" for x in df[c_]]
+        money_cols: Dict[str, Any] = {}
+        date_cols = {c_: st.column_config.DateColumn(c_, format="DD/MM/YYYY") for c_ in ("Sold", "Installed", "Ends") if c_ in df.columns}
+        st.caption("Tick a row to open the customer.")
+        clickable_rows(df, ids, f"ovd_{group}_{k[1]}", column_config={**money_cols, **date_cols},
+                       height=min(38 + 35 * len(df), 420))
+
+
 # ---------------- 📈 Funnel numbers for the Overview ----------------
 def funnel_stats(recs: List[Dict[str, Any]], start: date) -> Dict[str, Any]:
     """Booked (by the date it was booked), sat (by appointment date), sold (by sold date), installed (by install date)."""
@@ -11140,12 +11250,25 @@ def render_funnel(recs: List[Dict[str, Any]], start: date, period: str) -> None:
     close = f"{nsold / ns * 100:.0f}% of sits" if ns else period.lower()
     with st.container(key="card-sh-funnel"):
         section_header("£", "Sales funnel", f"Booked → sat → sold → installed · {period.lower()}")
-        kpis([(f"{nb:,}", "Booked", "appointments made", "#60A5FA"), (f"{ns:,}", "Sat", sit, "#34D399"),
-              (f"{nsold:,}", "Sold", close, "#F0645A"), (money(f["sold_tcv"]), "Sold value", f"{money(f['sold_mrr'])}/month new", "#FBBF24")], 4)
-        kpis([(f"{len(f['awaiting']):,}", "Awaiting install", f"{money(f['awaiting_mrr'])}/month", "#A78BFA"),
-              (money(f["awaiting_tcv"]), "Value to be installed", "sold, not yet in", "#A78BFA"),
-              (f"{len(f['installed']):,}", "Installed", period.lower(), "#34D399"),
-              (money(f["installed_tcv"]), "Installed value", period.lower(), "#34D399")], 4)
+        kpi_tiles([("booked", f"{nb:,}", "Booked", "appointments made", "#60A5FA"), ("sat", f"{ns:,}", "Sat", sit, "#34D399"),
+                   ("sold", f"{nsold:,}", "Sold", close, "#F0645A"),
+                   ("soldval", money(f["sold_tcv"]), "Sold value", f"{money(f['sold_mrr'])}/month new", "#FBBF24")], 4, "fun")
+        kpi_tiles([("await", f"{len(f['awaiting']):,}", "Awaiting install", f"{money(f['awaiting_mrr'])}/month", "#A78BFA"),
+                   ("awaitval", money(f["awaiting_tcv"]), "Value to be installed", "sold, not yet in", "#A78BFA"),
+                   ("inst", f"{len(f['installed']):,}", "Installed", period.lower(), "#34D399"),
+                   ("instval", money(f["installed_tcv"]), "Installed value", period.lower(), "#34D399")], 4, "fun")
+        _bk = sorted(f["booked"], key=lambda ar: str(ar[0].get("booked_at") or ""), reverse=True)
+        _st = sorted(f["sat"], key=lambda ar: str(ar[0].get("at") or ""), reverse=True)
+        _sold = sorted(f["sold"], key=lambda r: str((r.get("deal") or {}).get("won_at") or ""), reverse=True)
+        render_drill("fun", {
+            "booked": (f"Appointments booked · {period.lower()}", drill_appt_rows(_bk)),
+            "sat": (f"Appointments sat · {period.lower()}", drill_appt_rows(_st)),
+            "sold": (f"Sold · {period.lower()}", drill_rec_rows(_sold)),
+            "soldval": (f"Sold value · {period.lower()}", drill_rec_rows(_sold)),
+            "await": ("Sold, awaiting install", drill_rec_rows(f["awaiting"])),
+            "awaitval": ("Sold, awaiting install", drill_rec_rows(f["awaiting"])),
+            "inst": (f"Installed · {period.lower()}", drill_rec_rows(f["installed"])),
+            "instval": (f"Installed · {period.lower()}", drill_rec_rows(f["installed"]))})
         try:
             import altair as alt
             fd = pd.DataFrame([{"Stage": s_, "Count": n, "o": i} for i, (s_, n) in enumerate(
