@@ -4508,6 +4508,7 @@ def build_drafts_zip(items: List[Dict[str, Any]], attach_overview: bool) -> Tupl
 # ==========================================
 ZOHO_SEND_LIMIT = 100  # Zoho's Send Mail API allows 100 emails a day
 ZOHO_SCOPE = ("ZohoCRM.modules.leads.ALL,ZohoCRM.modules.accounts.READ,ZohoCRM.modules.contacts.READ,"
+              "ZohoCRM.modules.deals.READ,ZohoCRM.modules.deals.UPDATE,ZohoCRM.modules.accounts.UPDATE,"
               "ZohoCRM.modules.notes.CREATE,ZohoCRM.coql.READ,ZohoCRM.settings.fields.READ,ZohoCRM.org.READ,"
               "ZohoCRM.send_mail.leads.CREATE,ZohoCRM.Files.CREATE,ZohoCRM.settings.emails.READ")
 
@@ -9447,6 +9448,7 @@ def render_map_page() -> None:
 
 # ---------------- 📈 Overview (management) ----------------
 def render_overview_page() -> None:
+    zoho_deal_autosync()
     data = crm_get()
     recs = [r for r in data.values() if isinstance(r, dict)]
     now = now_uk()
@@ -10782,6 +10784,8 @@ def render_deals_page() -> None:
     today = now_uk().date()
     if not name_gate():
         return
+    zoho_deal_autosync()
+    data = crm_get()
     origins = lead_origins()
     sold_all = [r for r in data.values() if isinstance(r, dict) and r.get("status") in ("Won", "Installed", "Lost")
                 and ((r.get("deal") or {}).get("won_at") or r.get("status") != "Lost")]
@@ -10841,7 +10845,7 @@ def render_deals_page() -> None:
                 "Term (months)": int(to_num(d.get("term")) or 0) or None,
                 "Install date": to_date(d.get("install_date")), "Installed": r["status"] == "Installed",
                 "Paid out": bool(d.get("paid_out")), "Settlements paid": d.get("settled") or "",
-                "Deal notes": d.get("notes") or ""}
+                "Deal notes": d.get("notes") or "", "Zoho stage": (r.get("zoho_deal") or {}).get("stage") or ""}
 
     df = pd.DataFrame([_row(r) for r in rows]) if rows else pd.DataFrame()
     num = lambda c: float(df[c].fillna(0).sum()) if not df.empty else 0.0  # noqa: E731
@@ -10855,6 +10859,7 @@ def render_deals_page() -> None:
             period + (f" · {len(df) - len(live)} cancelled not counted" if len(df) - len(live) else ""))
     flash()
     show_crm_error()
+    render_zoho_deal_bar()
     with st.container(key="card-sh-deals"):
         section_header("02", "The deals", "Click any cell to change it, then press Save. Tick Installed once it's in,"
                        " Paid out once the finance company has paid.")
@@ -10863,7 +10868,7 @@ def render_deals_page() -> None:
         else:
             ed = st.data_editor(
                 df, hide_index=True, key=f"dl_ed_{ss.get('crm_ver', 0)}", **FULL_WIDTH, height=min(60 + 35 * len(df), 620),
-                column_order=[c for c in df.columns if not c.startswith("_")], disabled=["Company"],
+                column_order=[c for c in df.columns if not c.startswith("_")], disabled=["Company", "Zoho stage"],
                 column_config={
                     "Status": st.column_config.SelectboxColumn("Status", options=list(DEAL_STAGE_LABEL.values()), required=True),
                     "Sold date": st.column_config.DateColumn("Sold date", format="DD/MM/YYYY"),
@@ -10880,7 +10885,8 @@ def render_deals_page() -> None:
                     "Installed": st.column_config.CheckboxColumn("Installed"),
                     "Paid out": st.column_config.CheckboxColumn("Paid out"),
                     "Settlements paid": st.column_config.SelectboxColumn("Settlements paid", options=SETTLE_OPTS),
-                    "Deal notes": st.column_config.TextColumn("Deal notes", width="large")})
+                    "Deal notes": st.column_config.TextColumn("Deal notes", width="large"),
+                    "Zoho stage": st.column_config.TextColumn("Zoho stage", help="The deal's stage in Zoho (read only)")})
             e = ed[ed["Status"] != "Cancelled"]
             msum = lambda c: float(e[c].fillna(0).sum())  # noqa: E731
             st.caption(f"**{len(e)} deal(s)** · Turnover **{money(msum('Turnover £'))}** · Cash in deals "
@@ -10991,7 +10997,222 @@ def save_deal_rows(ed: pd.DataFrame, old_df: pd.DataFrame) -> int:
         changes[rec["id"]] = rec
     if changes:
         crm_save(changes, f"Sold deals: {len(changes)} updated")
+        if zoho_deals_on() and not st.session_state.get("zoho_needs_scope"):
+            try:  # Send sold / cancelled / installed straight to Zoho
+                res = zoho_deal_sync(list(changes))
+                if res["pushed"]:
+                    st.session_state["sh_flash_zoho"] = esc("🔄 Sent to Zoho: " + "; ".join(res["pushed"][:4]))
+            except Exception as exc:
+                st.session_state["sh_flash_zoho"] = f"⚠️ Saved here, but couldn't update Zoho ({exc}). It'll try again shortly."
+                st.session_state.pop("zds_at", None)
     return len(changes)
+
+
+
+# ---------------- 🔄 Deal stages ⇄ Zoho ----------------
+# Zoho deal stage -> the hub status it means. Zoho has no "installed" stage: installs come from the
+# Account's System Install Date.
+ZOHO_STAGE_TO_HUB = {
+    "Closed Won": "Won", "Closed Lost": "Lost", "Closed Lost to Competition": "Lost", "Failed Credit": "Lost",
+    "Meeting Complete": "Quoted", "Proposal Sent": "Quoted", "Negotiations": "Quoted", "Negotiation/Review": "Quoted",
+    "Follow Up Required": "Quoted",
+    "Dem Booked": "Appointment", "Dem Confirmed": "Appointment", "2nd Dem Booked": "Appointment",
+    "Needs Re-scheduling": "Appointment", "QC Completed": "Appointment", "Dem Approved": "Appointment",
+    "On-hold": ""}
+ZOHO_LOST = {k for k, v in ZOHO_STAGE_TO_HUB.items() if v == "Lost"}
+HUB_RANK = {"Appointment": 1, "Quoted": 2, "Won": 3, "Installed": 4}
+ZOHO_DEAL_SYNC_EVERY = timedelta(minutes=10)
+
+
+def zoho_deals_on() -> bool:
+    """On whenever Zoho is connected. Turn off with ZOHO_DEAL_SYNC = "no" in Secrets."""
+    return ZOHO.configured and _secret_value("ZOHO_DEAL_SYNC", "yes").strip().lower() not in ("no", "false", "0", "off")
+
+
+def _zoho_trigger() -> List[str]:
+    """Hub updates to Zoho don't fire Zoho workflows (so no surprise customer emails) unless
+    ZOHO_SYNC_WORKFLOWS = "yes" is in Secrets."""
+    return ["workflow"] if _secret_value("ZOHO_SYNC_WORKFLOWS", "no").strip().lower() in ("yes", "true", "1", "on") else []
+
+
+def _co_key(name: str) -> str:
+    n = (name or "").lower()
+    n = re.sub(r"\s+-\s+sw telecoms.*$", "", n)
+    n = re.sub(r"\b(ltd|limited|plc|llp|llc|uk|the|co|company|and|t/a)\b", " ", n.replace("&", " and "))
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+def zoho_fetch_deals() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for off in range(0, 2000, 200):
+        rows = ZOHO.coql("select id, Deal_Name, Stage, Closing_Date, Created_Time, Modified_Time, Account_Name, "
+                         "Account_Name.Account_Name, Account_Name.System_Install_Date from Deals where Stage is not null "
+                         f"order by Modified_Time desc limit {off}, 200")
+        out += rows
+        if len(rows) < 200:
+            break
+    return out
+
+
+def _zoho_put(module: str, row: Dict[str, Any]) -> None:
+    ZOHO._row_result(ZOHO._request("PUT", f"/crm/v8/{module}", json={"data": [row], "trigger": _zoho_trigger()}))
+
+
+def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Two-way: Zoho stage changes come into the hub; hub sales, cancellations and installs go out to Zoho."""
+    data = crm_get()
+    now, today = now_uk(), now_uk().date()
+    stamp = now.isoformat(timespec="seconds")
+    cand = [r for r in data.values() if isinstance(r, dict) and r.get("id") and (rids is None or r["id"] in rids) and (
+        r.get("zoho_deal") or r.get("zoho_id") or appts_of(r) or r.get("status") in ("Quoted", "Won", "Installed", "Lost"))]
+    res: Dict[str, Any] = {"linked": 0, "pulled": [], "pushed": [], "errors": []}
+    if not cand:
+        return res
+    deals = zoho_fetch_deals()
+    by_id = {str(d.get("id")): d for d in deals}
+    by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for d in deals:
+        for nm in {_co_key(d.get("Deal_Name") or ""), _co_key(d.get("Account_Name.Account_Name") or "")} - {""}:
+            by_name.setdefault(nm, []).append(d)
+    # Leads the hub sent that have since been converted into a deal
+    by_acc: Dict[str, List[Dict[str, Any]]] = {}
+    for d in deals:
+        if (d.get("Account_Name") or {}).get("id"):
+            by_acc.setdefault(str(d["Account_Name"]["id"]), []).append(d)
+    conv: Dict[str, str] = {}
+    lids = [str(r["zoho_id"]) for r in cand if str(r.get("zoho_id") or "").isdigit() and not (r.get("zoho_deal") or {}).get("id")]
+    for k in range(0, len(lids), 50):
+        for row in ZOHO.coql(f"select id, Converted_Deal, Converted_Account from Leads where (id in "
+                             f"({', '.join(lids[k:k + 50])}) and Converted__s = true) limit 0, 50"):
+            cd, ca = row.get("Converted_Deal") or {}, row.get("Converted_Account") or {}
+            if cd.get("id"):
+                conv[str(row["id"])] = str(cd["id"])
+            elif by_acc.get(str(ca.get("id") or "")):  # Converted without a deal: the account's latest deal
+                conv[str(row["id"])] = str(max(by_acc[str(ca["id"])], key=lambda x: str(x.get("Modified_Time") or ""))["id"])
+    changes: Dict[str, Dict[str, Any]] = {}
+    for r in cand:
+        link = str((r.get("zoho_deal") or {}).get("id") or conv.get(str(r.get("zoho_id") or "")) or "")
+        d = by_id.get(link) if link else None
+        if not d:  # Match on the company name, only to deals made around or after the first appointment
+            first = min([str(a.get("booked_at") or a.get("at") or "") for a in appts_of(r)] or [""])[:10]
+            hits = [x for x in by_name.get(_co_key(rec_label(r)), [])
+                    if not first or str(x.get("Created_Time") or "")[:10] >= (to_date(first) - timedelta(days=30)).isoformat()]
+            d = max(hits, key=lambda x: str(x.get("Modified_Time") or "")) if hits else None
+        if not d:
+            continue
+        res["linked"] += 1
+        rec, deal = dict(r), dict(r.get("deal") or {})
+        zd = dict(r.get("zoho_deal") or {})
+        zs, prev = d.get("Stage") or "", zd.get("stage")
+        acc = d.get("Account_Name") or {}
+        inst = str(d.get("Account_Name.System_Install_Date") or "")[:10]
+        hub = r.get("status") or "New"
+        target = ZOHO_STAGE_TO_HUB.get(zs, "")
+        new = hub
+        if prev != zs:  # Changed in Zoho since we last looked (or first look): bring it in, never backwards
+            if target == "Won" and hub not in SOLD:
+                new = "Won"
+            elif target == "Lost" and hub != "Installed" and hub != "Lost":
+                new = "Lost"
+            elif target in ("Appointment", "Quoted") and hub not in CLOSED and HUB_RANK.get(hub, 0) < HUB_RANK[target]:
+                new = target
+        if inst and new != "Installed" and (new in SOLD or target == "Won"):
+            new = "Installed"
+            deal["install_date"] = deal.get("install_date") or inst
+            deal["installed_at"] = deal.get("installed_at") or inst
+        if new == "Won" and not deal.get("won_at"):
+            deal["won_at"] = str(d.get("Closing_Date") or today.isoformat())[:10]
+        if new != hub:
+            rec["calls"] = calls_of(rec) + [{"at": stamp, "by": "Zoho", "outcome": "Status changed",
+                                             "notes": f"{hub} → {new} (Zoho deal stage: {zs or 'blank'})"}]
+            rec["status"] = new
+            res["pulled"].append(f"{rec_label(r)}: {hub} → {new}")
+        # Hub ahead of Zoho: send it across
+        want = zs
+        try:
+            if prev in (zs, None) and new in SOLD and zs != "Closed Won":
+                row = {"id": str(d["id"]), "Stage": "Closed Won"}
+                if deal.get("won_at"):
+                    row["Closing_Date"] = str(deal["won_at"])[:10]
+                _zoho_put("Deals", row)
+                want = "Closed Won"
+                res["pushed"].append(f"{rec_label(r)}: deal → Closed Won")
+            elif prev in (zs, None) and new == "Lost" and deal.get("won_at") and zs not in ZOHO_LOST:
+                _zoho_put("Deals", {"id": str(d["id"]), "Stage": "Closed Lost"})
+                want = "Closed Lost"
+                res["pushed"].append(f"{rec_label(r)}: deal → Closed Lost")
+            idate = str(deal.get("install_date") or deal.get("installed_at") or "")[:10]
+            if new == "Installed" and not inst and idate and acc.get("id") and zd.get("install_sent") != idate:
+                _zoho_put("Accounts", {"id": str(acc["id"]), "System_Install_Date": idate})
+                zd["install_sent"] = idate
+                res["pushed"].append(f"{rec_label(r)}: System Install Date {to_date(idate).strftime('%d/%m/%Y')}")
+        except ZohoError as exc:
+            res["errors"].append(f"{rec_label(r)}: {exc}")
+            if "permission" in str(exc).lower():
+                st.session_state["zoho_needs_scope"] = True
+                break
+        zd_new = {"id": str(d["id"]), "account_id": str(acc.get("id") or ""), "stage": want,
+                  "name": d.get("Deal_Name") or "", "synced_at": stamp,
+                  **({"install_sent": zd["install_sent"]} if zd.get("install_sent") else {})}
+        if zd_new != dict(r.get("zoho_deal") or {}, synced_at=stamp) or new != hub or deal != (r.get("deal") or {}):
+            rec["zoho_deal"] = zd_new
+            if new in SOLD or deal:
+                rec["deal"] = deal
+            changes[rec["id"]] = rec
+    if changes:
+        crm_save(changes, f"Zoho deals: {len(res['pulled'])} in, {len(res['pushed'])} out")
+    st.session_state["zds_at"] = now
+    st.session_state["zds_last"] = res
+    return res
+
+
+def zoho_deal_autosync() -> None:
+    """Quietly checks Zoho every 10 minutes while someone is on the deals, dashboard or overview pages."""
+    ss = st.session_state
+    if not zoho_deals_on() or ss.get("zoho_needs_scope"):
+        return
+    last = ss.get("zds_at")
+    if last and now_uk() - last < ZOHO_DEAL_SYNC_EVERY:
+        return
+    try:
+        with st.spinner("Checking Zoho for deal updates…"):
+            res = zoho_deal_sync()
+    except Exception as exc:
+        ss["zds_at"] = now_uk()
+        ss["zds_last"] = {"linked": 0, "pulled": [], "pushed": [], "errors": [str(exc)]}
+        if "permission" in str(exc).lower():
+            ss["zoho_needs_scope"] = True
+        return
+    if res["pulled"] or res["pushed"]:
+        ss["sh_flash_zoho"] = esc(f"🔄 Zoho: {len(res['pulled'])} update(s) in, {len(res['pushed'])} sent across. "
+                                  + "; ".join((res["pulled"] + res["pushed"])[:4]) + ("…" if len(res["pulled"] + res["pushed"]) > 4 else ""))
+
+
+def render_zoho_deal_bar() -> None:
+    """The Zoho line on the Sold deals page: when it last checked, and a button to check now."""
+    ss = st.session_state
+    if not zoho_deals_on():
+        return
+    z1, z2 = st.columns([3, 1], vertical_alignment="center")
+    if ss.get("zoho_needs_scope"):
+        z1.warning("🔄 Zoho deal sync needs one more permission. Reconnect Zoho in the sidebar (Connect Zoho) with the"
+                   " new scope, then it starts by itself.")
+    else:
+        last, info = ss.get("zds_at"), ss.get("zds_last") or {}
+        z1.caption(f"🔄 Linked to Zoho: {info.get('linked', 0)} deal(s) matched · last checked "
+                   f"{last.strftime('%H:%M') if last else 'not yet'} · Zoho's deal stage comes in, and anything marked"
+                   " sold, cancelled or installed here goes back to Zoho."
+                   + (f" ⚠️ {info['errors'][0]}" if info.get("errors") else ""))
+    if z2.button("🔄 Check Zoho now", key="zds_now", **FULL_WIDTH):
+        ss.pop("zoho_needs_scope", None)
+        try:
+            with st.spinner("Checking Zoho…"):
+                res = zoho_deal_sync()
+            ss["sh_flash"] = (f"🔄 Zoho checked: {res['linked']} deal(s) matched, {len(res['pulled'])} update(s) in, "
+                              f"{len(res['pushed'])} sent across." + (f" ⚠️ {res['errors'][0]}" if res["errors"] else ""))
+        except Exception as exc:
+            ss["sh_flash"] = f"⚠️ Couldn't check Zoho: {exc}"
+        st.rerun()
 
 
 # ---------------- 📊 Sales dashboard ----------------
@@ -11048,6 +11269,7 @@ def _dash_bar(df: pd.DataFrame, cat: str, measure: str, label: str, horizontal: 
 
 
 def render_dashboard_page() -> None:
+    zoho_deal_autosync()
     data = crm_get()
     today = now_uk().date()
     origins = lead_origins()
