@@ -8668,10 +8668,24 @@ def render_caller_page() -> None:
     today = now_uk().date()
     if not name_gate():
         return
-    with st.expander("🎛 Who to call: " + seg_summary(seg_from_state("ca")) +
-                     (f" · group: {ss['ca_group']}" if ss.get("ca_group") else ""), expanded=False):
-        seg = render_segment_filters("ca", show_status=False)
-        fut = st.toggle("Include call-backs that aren't due yet", key="ca_future")
+    live = ss.get("ca_live")
+    if live is None:  # First visit: whatever is set now is the list
+        live = ss["ca_live"] = {"seg": seg_from_state("ca"), "group": ss.get("ca_group") or "",
+                                "fut": bool(ss.get("ca_future"))}
+    with st.expander("🎛 Who to call: " + seg_summary(live["seg"]) +
+                     (f" · group: {live['group']}" if live.get("group") else ""), expanded=False):
+        draft = render_segment_filters("ca", show_status=False)
+        draft_fut = st.toggle("Include call-backs that aren't due yet", key="ca_future")
+        changed = draft != live["seg"] or draft_fut != live.get("fut")
+        b1, b2 = st.columns([1.2, 2], vertical_alignment="center")
+        if b1.button("✅ Build my call list", key="ca_build", type="primary", **FULL_WIDTH, disabled=not changed,
+                     help="Set as many filters as you like, then press this to make the list"):
+            ss["ca_live"] = {"seg": draft, "group": ss.get("ca_group") or "", "fut": draft_fut}
+            ss["sh_flash"] = "✅ Call list built: " + seg_summary(draft)
+            st.rerun()
+        b2.caption("You've changed the filters. Add any others you want, then press **Build my call list**."
+                   if changed else "Change the filters above, then press Build my call list.")
+    seg, fut = live["seg"], bool(live.get("fut"))
     focus = [r for r in (ss.get("caller_focus") or []) if r in data]
     order = focus or caller_queue(data, seg, fut, crm_user())
     now_ = now_uk()
@@ -10591,12 +10605,12 @@ def render_users_page() -> None:
 
 
 # ---------------- 💷 Sold deals register ----------------
-DEFAULT_ORIGINS = ["BNP data", "AI Meraki", "MVF", "Network Telecoms data", "Seed AI", "Referral", "Own data",
+DEFAULT_ORIGINS = ["BNP data", "AI Meraki", "MVF", "Network Telecoms data", "Seed AI", "GW Lead", "Referral", "Own data",
                    "Existing customer", "Website", "Other"]
 # Other spellings seen in lists and file names -> the lead source they mean
 ORIGIN_ALIASES = {"bnp": "BNP data", "masterdata": "BNP data", "meraki": "AI Meraki", "mvf": "MVF", "seed": "Seed AI",
                   "networktelecoms": "Network Telecoms data", "nwt": "Network Telecoms data", "referral": "Referral",
-                  "website": "Website"}
+                  "website": "Website", "gw": "GW Lead", "gwlead": "GW Lead"}
 
 
 @st.cache_data(show_spinner=False, ttl=300)
@@ -11234,14 +11248,37 @@ def zoho_new_lead_fields(rec: Dict[str, Any], status: str) -> Dict[str, Any]:
                    ("website", "Website"), ("address", "Street"), ("town", "City"), ("postcode", "Zip_Code")):
         if rec.get(k):
             f[api] = str(rec[k])
-    if lead_source_ok():
-        f["Lead_Source"] = zoho_lead_source()
+    zsrc = zoho_source_for(rec)
+    if zsrc:
+        f["Lead_Source"] = zsrc
     if status:
         f["Lead_Status"] = status
     f["Description"] = (f"Added by the SW Sales Hub when {rec['appointments'][-1].get('booked_by') or 'a caller'} booked"
                         f" an appointment on {now_uk().strftime('%d %b %Y')}."
                         + (f" Company number: {rec['company_number']}." if rec.get("company_number") else ""))
     return f
+
+
+# Hub lead source -> the matching Zoho Lead Source, where the names differ
+ZOHO_SOURCE_ALIASES = {"seed ai": "AI SEED", "network telecoms data": "NWT", "referral": "External Referral",
+                       "website": "Web Research"}
+
+
+def zoho_source_for(rec: Dict[str, Any]) -> str:
+    """The Zoho Lead Source for a new lead: the hub's lead source when Zoho has it (e.g. GW Lead, MVF, AI Meraki),
+    otherwise the SW default (ZOHO_LEAD_SOURCE, 'SW Telecoms'). Every SW lead is also tagged 'SW Telecoms'."""
+    opts = ZOHO.picklist(st.session_state.get("pe_lead_fields") or {}, "Lead_Source")
+    low = {o.lower(): o for o in opts}
+    hub = (rec.get("lead_source") or "").strip()
+    if hub and hub.lower() != "maincomms":
+        hit = low.get(hub.lower()) or low.get(ZOHO_SOURCE_ALIASES.get(hub.lower(), "").lower())
+        if hit and hit.lower() != "maincomms":
+            return hit
+    return zoho_lead_source() if lead_source_ok() else ""
+
+
+def zoho_sw_tag() -> str:
+    return _secret_value("ZOHO_SW_TAG", "SW Telecoms")
 
 
 def zoho_appt_note(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tuple[str, str]:
@@ -11288,6 +11325,10 @@ def zoho_send_appt(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tup
             zid = ZOHO.create_lead(zoho_new_lead_fields(rec, status))
             if not zid:
                 return False, "Zoho didn't return the new lead"
+            try:  # Keeps every SW lead findable in Zoho, whatever its lead source
+                zoho_add_tag(str(zid), zoho_sw_tag())
+            except Exception:
+                pass
             ZOHO.add_note(str(zid), title, body)
             what = "Sent to Zoho: new lead added with the appointment."
         rec["zoho_id"], rec["zoho_module"] = str(zid), module
