@@ -592,6 +592,18 @@ def check_password() -> bool:
         return False
 
     users = active_hub_users()
+    ss = st.session_state
+
+    # Coming back to a page that was signed in (reloaded, or reconnected after time away): sign straight back in
+    if not ss.get("password_correct"):
+        who = session_user(st.query_params.get("s") or "")
+        if who and who in users:
+            ss.update(password_correct=True, role="full", quick_user=who, hub_user=who,
+                      hub_admin=users[who].get("role") == "Admin")
+            return True
+        if st.query_params.get("s"):
+            ss["login_note"] = "Your sign-in had run out, so please sign in again."
+            del st.query_params["s"]
 
     def password_entered():
         typed = st.session_state.get("password", "").encode("utf-8")
@@ -623,6 +635,7 @@ def check_password() -> bool:
                     break
         if role:
             st.session_state["password_correct"] = True
+            st.session_state.pop("login_note", None)
             st.session_state["role"], st.session_state["quick_user"] = role, who
             del st.session_state["password"]
         else:
@@ -653,6 +666,8 @@ def check_password() -> bool:
                 and not st.session_state["password_correct"]
             ):
                 st.error("Incorrect password. Please try again.")
+            elif ss.get("login_note"):
+                st.info(ss["login_note"])
 
     return False
 
@@ -5596,6 +5611,108 @@ DEFAULT_USERS = {"Admin": "Admin", "Dan": "Admin", "Telesales 1": "Telesales", "
 USER_ROLES = ["Admin", "Telesales"]
 
 
+# ---------------- 💾 Each person's call list, kept between sign-ins ----------------
+WORK_STORE = SentLog("GITHUB_WORK_PATH", "work.json", ".sales_hub_work.json")
+
+
+def _json_ok(v: Any) -> bool:
+    try:
+        json.dumps(v)
+        return True
+    except Exception:
+        return False
+
+
+def save_call_list() -> None:
+    """Saves the Caller filters and the built list for whoever is signed in."""
+    ss = st.session_state
+    who = ss.get("hub_user")
+    if not who:
+        return
+    keys = {k: v for k, v in ss.items() if isinstance(k, str) and (k.startswith("ca_seg_") or k in ("ca_group", "ca_future"))
+            and _json_ok(v)}
+    entry = {"live": ss.get("ca_live"), "keys": keys, "at": now_uk().isoformat(timespec="seconds")}
+    if not _json_ok(entry):
+        return
+    try:
+        WORK_STORE.apply({who: entry}, f"Call list saved for {who}")
+    except Exception:
+        pass  # Never hold up calling over this
+
+
+def restore_call_list() -> None:
+    ss = st.session_state
+    who = ss.get("hub_user")
+    if not who:
+        return
+    try:
+        entry = (WORK_STORE.load() or {}).get(who) or {}
+    except Exception:
+        return
+    if not entry.get("live"):
+        return
+    for k, v in (entry.get("keys") or {}).items():
+        if k not in ss:
+            ss[k] = v
+    ss["ca_live"] = entry["live"]
+    ss["sh_flash"] = "↩️ Picked up where you left off: " + seg_summary(entry["live"].get("seg") or {})
+
+
+IDLE_REFRESH_MINUTES = 20
+
+
+def idle_refresh() -> None:
+    """After 20 minutes away the browser's link to the app can go stale (clicks stop working). This quietly
+    reloads the page when they come back (or after 20 idle minutes); the signed link keeps them signed in."""
+    mins = int(_secret_value("IDLE_REFRESH_MINUTES", str(IDLE_REFRESH_MINUTES)) or IDLE_REFRESH_MINUTES)
+    js = """
+(function(){var P=window.parent;if(!P||P.__hubIdle)return;P.__hubIdle=1;
+var s=P.document.createElement('script');s.textContent="(function(){var L=%d*60000,t=Date.now();"+
+"function a(){t=Date.now();}['mousemove','keydown','click','scroll','touchstart','wheel'].forEach(function(e){"+
+"document.addEventListener(e,a,{passive:true,capture:true});});"+
+"function chk(){if(Date.now()-t>L){t=Date.now();location.reload();}}"+
+"document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')chk();});"+
+"window.addEventListener('focus',chk);setInterval(chk,60000);})();";
+P.document.head.appendChild(s);})();
+""" % max(5, mins)
+    with st.container(key="hub-idle"):
+        if hasattr(st, "iframe"):
+            st.iframe(f"<script>{js}</script>", height=1)
+        else:
+            components.html(f"<script>{js}</script>", height=0)
+
+
+SESSION_HOURS = 12  # How long a sign-in lasts (a working day), unless they sign out
+
+
+def _session_key() -> bytes:
+    try:
+        base = str(st.secrets["APP_PASSWORD"])
+    except Exception:
+        base = ""
+    return ("sw-hub-session:" + base + ":" + _secret_value("SESSION_SECRET", "")).encode("utf-8")
+
+
+def session_token(user: str) -> str:
+    exp = int(time.time()) + SESSION_HOURS * 3600
+    body = f"{user}|{exp}"
+    sig = hmac.new(_session_key(), body.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return base64.urlsafe_b64encode(f"{body}|{sig}".encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def session_user(token: str) -> str:
+    """The signed-in user from the page link, or "" if it's missing, tampered with or out of date."""
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode("utf-8")
+        user, exp, sig = raw.rsplit("|", 2)
+        good = hmac.new(_session_key(), f"{user}|{exp}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        if hmac.compare_digest(sig, good) and int(exp) > time.time():
+            return user
+    except Exception:
+        pass
+    return ""
+
+
 def _pw_hash(pw: str) -> str:
     return hashlib.sha256(("sw-sales-hub:" + (pw or "")).encode("utf-8")).hexdigest()
 
@@ -6105,9 +6222,15 @@ with st.sidebar:
     _s1, _s2 = st.columns([1.15, 1], vertical_alignment="center")
     _s1.caption(f"👤 Signed in as **{esc(_me)}**" if _me else "")
     if _s2.button("Sign out", key="sb_signout", **FULL_WIDTH):
+        if "s" in st.query_params:
+            del st.query_params["s"]
         for _k in list(st.session_state):
             del st.session_state[_k]
         st.rerun()
+    if st.session_state.get("hub_user") and st.session_state.get("role") == "full":
+        if not session_user(st.query_params.get("s") or ""):
+            st.query_params["s"] = session_token(st.session_state["hub_user"])
+        idle_refresh()
     if not QUICK_MODE:
         def _sb_find() -> None:
             q_ = (st.session_state.get("sb_find") or "").strip()
@@ -7102,6 +7225,7 @@ div[class*="st-key-card-sh"] { background: linear-gradient(180deg, rgba(22,31,51
 .sh-kpi .v { font-size: 1.6rem; font-weight: 800; letter-spacing: -.02em; color: var(--text); line-height: 1.1; }
 .sh-kpi .l { font-size: .72rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: .06em; margin-top: 6px; }
 .sh-kpi .f { font-size: .76rem; color: var(--faint); margin-top: 6px; }
+.st-key-hub-idle { display: none !important; }
 div[class*="st-key-ovt-"] { position: relative; }
 div[class*="st-key-ovt-"] .sh-kpi { margin-bottom: 12px; transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
 div[class*="st-key-ovt-"]:hover .sh-kpi { transform: translateY(-2px); border-color: var(--c) !important;
@@ -8709,6 +8833,9 @@ def render_caller_page() -> None:
     today = now_uk().date()
     if not name_gate():
         return
+    if not ss.get("_work_loaded"):  # First time on the Caller this session: bring back their last list
+        ss["_work_loaded"] = True
+        restore_call_list()
     live = ss.get("ca_live")
     if live is None:  # First visit: whatever is set now is the list
         live = ss["ca_live"] = {"seg": seg_from_state("ca"), "group": ss.get("ca_group") or "",
@@ -8722,6 +8849,7 @@ def render_caller_page() -> None:
         if b1.button("✅ Build my call list", key="ca_build", type="primary", **FULL_WIDTH, disabled=not changed,
                      help="Set as many filters as you like, then press this to make the list"):
             ss["ca_live"] = {"seg": draft, "group": ss.get("ca_group") or "", "fut": draft_fut}
+            save_call_list()
             ss["sh_flash"] = "✅ Call list built: " + seg_summary(draft)
             st.rerun()
         b2.caption("You've changed the filters. Add any others you want, then press **Build my call list**."
@@ -10671,12 +10799,22 @@ def render_users_page() -> None:
 
 
 # ---------------- 💷 Sold deals register ----------------
-DEFAULT_ORIGINS = ["BNP data", "AI Meraki", "MVF", "Network Telecoms data", "Seed AI", "GW Lead", "Referral", "Own data",
-                   "Existing customer", "Website", "Other"]
+# Named exactly as in Zoho's Lead Source list, so the two always match
+DEFAULT_ORIGINS = ["BNP Data", "AI Meraki", "MVF", "NWT", "AI SEED", "GW Lead", "Customer Referral", "Own Data",
+                   "Existing Customer", "Website Enquiry", "Other"]
+# The hub's older names -> the Zoho name (records saved before Dec 2026 keep working)
+ORIGIN_RENAMES = {"bnp data": "BNP Data", "network telecoms data": "NWT", "seed ai": "AI SEED", "referral": "Customer Referral",
+                  "own data": "Own Data", "existing customer": "Existing Customer", "website": "Website Enquiry",
+                  "ai meraki": "AI Meraki", "seed data ai": "AI SEED", "website enquiry": "Website Enquiry"}
 # Other spellings seen in lists and file names -> the lead source they mean
-ORIGIN_ALIASES = {"bnp": "BNP data", "masterdata": "BNP data", "meraki": "AI Meraki", "mvf": "MVF", "seed": "Seed AI",
-                  "networktelecoms": "Network Telecoms data", "nwt": "Network Telecoms data", "referral": "Referral",
-                  "website": "Website", "gw": "GW Lead", "gwlead": "GW Lead"}
+ORIGIN_ALIASES = {"bnp": "BNP Data", "masterdata": "BNP Data", "meraki": "AI Meraki", "mvf": "MVF", "seed": "AI SEED",
+                  "networktelecoms": "NWT", "nwt": "NWT", "referral": "Customer Referral",
+                  "website": "Website Enquiry", "gw": "GW Lead", "gwlead": "GW Lead"}
+
+
+def canon_origin(v: Any) -> str:
+    v = str(v or "").strip()
+    return ORIGIN_RENAMES.get(v.lower(), v)
 
 
 @st.cache_data(show_spinner=False, ttl=300)
@@ -10693,10 +10831,10 @@ def base_origins() -> List[str]:
 def lead_source_of(r: Dict[str, Any]) -> str:
     """The record's lead source: set by hand, from its sale, or worked out from the list it came in on."""
     if r.get("lead_source"):
-        return str(r["lead_source"])
+        return canon_origin(r["lead_source"])
     d = r.get("deal") or {}
     if d.get("origin"):
-        return str(d["origin"])
+        return canon_origin(d["origin"])
     src = re.sub(r"[^a-z0-9]", "", f"{r.get('source') or ''} {' '.join(r.get('tags') or [])}".lower())
     if not src:
         return ""
@@ -10716,7 +10854,7 @@ SETTLE_OPTS = ["", "Yes", "No", "N/A"]
 
 def lead_origins() -> List[str]:
     """Where deals come from: LEAD_ORIGINS in Secrets (a list), else the defaults, plus any already used on a deal."""
-    used = {str(v) for r in crm_get().values() if isinstance(r, dict)
+    used = {canon_origin(v) for r in crm_get().values() if isinstance(r, dict)
             for v in (r.get("lead_source"), (r.get("deal") or {}).get("origin")) if v}
     return list(dict.fromkeys(base_origins() + sorted(used, key=str.lower)))
 
@@ -10724,7 +10862,7 @@ def lead_origins() -> List[str]:
 def guess_origin(r: Dict[str, Any], origins: List[str]) -> str:
     """The deal's lead origin, or a best guess from where the record came from (e.g. an 'MVF November.csv' upload)."""
     d = r.get("deal") or {}
-    return str(d.get("origin") or lead_source_of(r))
+    return canon_origin(d.get("origin")) or lead_source_of(r)
 
 
 def deal_extra_inputs(prefix: str, rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -11633,8 +11771,7 @@ def zoho_new_lead_fields(rec: Dict[str, Any], status: str) -> Dict[str, Any]:
 
 
 # Hub lead source -> the matching Zoho Lead Source, where the names differ
-ZOHO_SOURCE_ALIASES = {"seed ai": "AI SEED", "network telecoms data": "NWT", "referral": "External Referral",
-                       "website": "Web Research"}
+ZOHO_SOURCE_ALIASES: Dict[str, str] = {}  # The hub uses Zoho's own names now; add any odd ones here
 
 
 def zoho_source_for(rec: Dict[str, Any]) -> str:
@@ -11642,7 +11779,7 @@ def zoho_source_for(rec: Dict[str, Any]) -> str:
     otherwise the SW default (ZOHO_LEAD_SOURCE, 'SW Telecoms'). Every SW lead is also tagged 'SW Telecoms'."""
     opts = ZOHO.picklist(st.session_state.get("pe_lead_fields") or {}, "Lead_Source")
     low = {o.lower(): o for o in opts}
-    hub = (rec.get("lead_source") or "").strip()
+    hub = canon_origin(rec.get("lead_source"))
     if hub and hub.lower() != "maincomms":
         hit = low.get(hub.lower()) or low.get(ZOHO_SOURCE_ALIASES.get(hub.lower(), "").lower())
         if hit and hit.lower() != "maincomms":
