@@ -426,6 +426,34 @@ body [data-testid$="InputField"] { background: #FFFFFF !important; border-color:
 body [data-testid$="InputField"] [role="spinbutton"], body [data-testid$="InputField"] span { color: var(--text) !important; }
 body [data-testid$="InputField"] svg, body [data-testid$="InputField"] button { color: var(--muted) !important; }
 body [data-testid="stAlert"] p { color: var(--text) !important; }
+/* Message boxes (info, success, warning, error) */
+body [data-testid="stAlertContainer"] { background: #EAF1FB !important; border: 1px solid #C9DAF2 !important; }
+body [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) { background: #E8F6EE !important; border-color: #BFE3CE !important; }
+body [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) { background: #FDF5E3 !important; border-color: #F1DDAA !important; }
+body [data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) { background: #FDECEC !important; border-color: #F3C4C4 !important; }
+body [data-testid="stAlertContainer"] p, body [data-testid="stAlertContainer"] li, body [data-testid="stAlertContainer"] span,
+body [data-testid="stAlertContainer"] strong { color: var(--text) !important; }
+/* Time picker, file upload, pills, metric change, progress, code */
+body [data-testid="stTimeInputTimeDisplay"], body [data-testid="stTimeInputTimeDisplay"] > div {
+  background: #FFFFFF !important; border-color: var(--border-strong) !important; }
+body [data-testid="stTimeInputTimeDisplay"] span { color: var(--text) !important; }
+body [data-testid="stFileUploaderDropzone"] { background: var(--surface-2) !important; border: 1px dashed var(--border-strong) !important; }
+body [data-testid="stFileUploaderDropzone"] span, body [data-testid="stFileUploaderDropzone"] small,
+body [data-testid="stFileUploaderDropzone"] svg { color: var(--muted) !important; }
+body [data-testid="stFileUploaderDropzone"] button, body [data-testid="stFileUploaderFile"] button {
+  background: #FFFFFF !important; color: var(--text) !important; border: 1px solid var(--border-strong) !important; }
+body [data-testid="stFileUploaderDropzone"] button span, body [data-testid="stFileUploaderFile"],
+body [data-testid="stFileUploaderFile"] * { color: var(--text) !important; }
+body [data-testid="stButtonGroup"] button[aria-checked="false"] { background: #FFFFFF !important; border: 1px solid var(--border-strong) !important; }
+body [data-testid="stButtonGroup"] button[aria-checked="false"], body [data-testid="stButtonGroup"] button[aria-checked="false"] * { color: var(--text) !important; }
+body [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Up"]) { background: #E8F6EE !important; color: var(--good) !important; }
+body [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Down"]) { background: #FDECEC !important; color: var(--bad) !important; }
+body [data-testid="stMetricDelta"] p { color: inherit !important; }
+body [data-testid="stProgressBarTrack"] { background: var(--surface-3) !important; }
+body [data-testid="stCode"] pre, body .stCode pre { background: var(--surface-2) !important; }
+body [data-testid="stCode"] code, body [data-testid="stCode"] code span { color: var(--text) !important; }
+body [data-testid="stElementToolbarButtonContainer"], body [data-testid="stElementToolbar"] { background: #FFFFFF !important; }
+body [data-testid="stElementToolbar"] button, body [data-testid="stElementToolbar"] svg { color: var(--muted) !important; }
 /* Tables and the map are drawn in the dark theme: flip them light */
 body [data-testid="stDataFrame"] {
   filter: invert(0.93) hue-rotate(180deg) saturate(1.2); }
