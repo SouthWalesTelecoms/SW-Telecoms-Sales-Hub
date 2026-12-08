@@ -8279,7 +8279,7 @@ def log_outcome(rid: str, outcome: str, notes: str = "", next_action: Optional[d
 
 def caller_queue(data: Dict[str, Any], seg: Optional[Dict[str, Any]] = None, include_future: bool = False,
                  me: str = "") -> List[str]:
-    """Who to ring next: call-backs that are due (timed ones from 10 minutes before), then people never called,
+    """Who to ring next: call-backs that are due (timed ones from 2 minutes before), then people never called,
     then the rest. Closed records and booked-in appointments are left out."""
     now = now_uk()
     today = now.date()
@@ -8483,7 +8483,10 @@ def goto_view(view: str) -> None:
 
 
 def open_in_caller(rid: str) -> None:
+    """Opens this customer in the Caller, even if they're not on the current call list. They stay open
+    (through booking forms and other clicks) until an outcome moves the Caller on."""
     st.session_state["caller_rid"] = rid
+    st.session_state["caller_opened"] = rid
     goto_view("caller")
 
 
@@ -8543,7 +8546,7 @@ def render_record_editor(rid: str) -> None:
             q1, q2, q3, q4 = st.columns(4)
             hs = q1.number_input("Handsets", min_value=0, step=1, value=int(to_num(r.get("handsets")) or 0))
             prov = q2.text_input("Current provider", value=r.get("provider") or "")
-            ce = q3.date_input("Their contract ends", value=to_date(r.get("contract_end")), format="DD/MM/YYYY")
+            cl, ce = contract_left_input(q3, r)
             ho = q4.text_input("Head office phone", value=r.get("ho_phone") or "")
             t1_, t2_ = st.columns([3, 1])
             tags_in = t1_.text_input("Tags (comma separated)", value=", ".join(r.get("tags") or []),
@@ -8588,7 +8591,7 @@ def render_record_editor(rid: str) -> None:
             new = {**r, **{k: (v.strip() if isinstance(v, str) else v) for k, v in vals.items()}, "status": status,
                    "next_action": nd.isoformat() if nd else "", "owner": owner.strip(), "next_note": next_note.strip(),
                    "handsets": int(hs) or "", "provider": prov.strip(), "contract_end": ce.isoformat() if ce else "",
-                   "ho_phone": normalise_uk_phone(ho) or ho.strip(), "tps_ok": bool(tps_ok),
+                   "contract_left": cl, "ho_phone": normalise_uk_phone(ho) or ho.strip(), "tps_ok": bool(tps_ok),
                    "tags": [t.strip() for t in tags_in.split(",") if t.strip()]}
             if lead_src and lead_src != lead_source_of(r):
                 new["lead_source"] = lead_src
@@ -8877,7 +8880,7 @@ def render_caller_page() -> None:
         t_, r_ = later[0]
         st.caption(f"⏰ Next timed call-back: **{t_}** {esc(rec_label(r_))}"
                    + (f" (+{len(later) - 1} more later today)" if len(later) > 1 else "")
-                   + ". It joins the top of the list 10 minutes before.")
+                   + f". It joins the top of the list {CALLBACK_LEAD_MINUTES} minutes before.")
     if focus:
         st.info(f"Calling the {len(focus)} customer(s) you picked.")
         if st.button("Back to the full call list", key="ca_unfocus"):
@@ -8891,9 +8894,11 @@ def render_caller_page() -> None:
             goto_view("local")
             st.rerun()
     rid = ss.get("caller_rid")
-    if rid not in data or (rid not in order and not ss.get("caller_pin")):
+    if rid not in data or (rid not in order and not ss.get("caller_pin") and rid != ss.get("caller_opened")):
         rid = order[0] if order else None
     ss.pop("caller_pin", None)
+    if ss.get("caller_opened") and rid != ss.get("caller_opened"):
+        ss.pop("caller_opened", None)
     if not rid:
         with st.container(key="card-sh-empty"):
             section_header("🎉", "Nothing to call right now",
@@ -8934,8 +8939,7 @@ def render_caller_page() -> None:
                                      key=f"ca_hs_{rid}")
                 prov = k2.text_input("Current provider", value=r.get("provider") or "", key=f"ca_prov_{rid}",
                                      placeholder="e.g. BT, Daisy")
-                ce = k3.date_input("Their contract ends", value=to_date(r.get("contract_end")), format="DD/MM/YYYY",
-                                   key=f"ca_ce_{rid}")
+                cl, ce = contract_left_input(k3, r, key=f"ca_cl_{rid}")
                 k4, k5, k6 = st.columns(3)
                 dm = k4.text_input("Decision maker", value=r.get("contact") or "", key=f"ca_dm_{rid}")
                 em = k5.text_input("Email", value=r.get("email") or "", key=f"ca_emv_{rid}")
@@ -8944,14 +8948,15 @@ def render_caller_page() -> None:
                 if st.button("💾 Save details", key=f"ca_det_{rid}"):
                     latest = crm_get().get(rid) or r
                     upd = {**latest, "handsets": int(hs) or "", "provider": prov.strip(),
-                           "contract_end": ce.isoformat() if ce else "", "contact": dm.strip() or latest.get("contact", ""),
+                           "contract_end": ce.isoformat() if ce else "", "contract_left": cl,
+                           "contact": dm.strip() or latest.get("contact", ""),
                            "email": em.strip() or latest.get("email", ""), "tps_ok": bool(ok_call)}
                     crm_save({rid: upd}, f"details for {rec_label(r)}")
                     ss["sh_flash"] = f"💾 Saved details for {esc(rec_label(r))}."
                     ss["caller_pin"] = True
                     st.rerun()
             learned = {"handsets": int(hs) or None, "provider": prov.strip() or None,
-                       "contract_end": ce.isoformat() if ce else None}
+                       "contract_end": ce.isoformat() if ce else None, "contract_left": cl or None}
             render_html('<div class="sh-section">One click: outcome & next action</div>')
             nwd = next_working_day(today)
             o1, o2, o3 = st.columns(3)
@@ -9006,10 +9011,12 @@ def render_caller_page() -> None:
             render_html('<div class="sh-section">Other outcomes</div>')
             y1, y2 = st.columns(2)
             if y1.button("📆 In contract: call before it ends", key=f"ca_inc_{rid}", **FULL_WIDTH,
-                         disabled=not ce, help="Fill in 'Their contract ends' above first. We'll call back 3 months before."):
+                         disabled=not ce or cl == "Out of contract",
+                         help="Pick 'Years left on contract' above first. We'll call back 3 months before it ends."):
                 back = max(next_working_day(today, 5), ce - timedelta(days=90))
                 log_outcome(rid, "In contract", notes, next_action=back, status="Call back", fields=learned)
-                ss["sh_flash"] = (f"📆 {esc(rec_label(r))} is in contract until {ce.strftime('%b %Y')}: back on the"
+                _left = f"with {cl} left" if cl else f"until {ce.strftime('%b %Y')}"
+                ss["sh_flash"] = (f"📆 {esc(rec_label(r))} is in contract {_left}: back on the"
                                   f" list {back.strftime('%a %d %b %Y')}.")
                 ss["caller_rid"] = None
                 st.rerun()
@@ -10183,13 +10190,53 @@ def facts_chips(r: Dict[str, Any]) -> List[str]:
         out.append(chip(f"Lines: {r['line_type']}", "warn" if r["line_type"] in ("ISDN", "Analogue") else ""))
     d = end_date_of(r)
     if d:
-        lbl = "Contract" if r.get("contract_end") else "Lease"
-        out.append(chip(f"{lbl} {'ended' if d < today else 'ends'} {d.strftime('%b %Y')}", "warn" if d < today + timedelta(days=183) else ""))
+        if r.get("contract_left") in CONTRACT_LEFT[1:]:
+            cl = r["contract_left"]
+            out.append(chip("Out of contract" if cl == "Out of contract" else f"Contract: {cl} left",
+                            "warn" if cl in ("Out of contract", "Under 1 year") else ""))
+        else:
+            lbl = "Contract" if r.get("contract_end") else "Lease"
+            out.append(chip(f"{lbl} {'ended' if d < today else 'ends'} {d.strftime('%b %Y')}", "warn" if d < today + timedelta(days=183) else ""))
     if r.get("provider"):
         out.append(chip(f"With {r['provider']}", "muted"))
     for t in (r.get("tags") or [])[:4]:
         out.append(chip("🏷 " + t, "accent"))
     return out
+
+
+# ---------------- Years left on their contract ----------------
+CONTRACT_LEFT = ["", "Out of contract", "Under 1 year", "1 year", "2 years", "3 years", "4 years", "5+ years"]
+_CONTRACT_DAYS = {"Out of contract": 0, "Under 1 year": 182, "1 year": 365, "2 years": 730, "3 years": 1095,
+                  "4 years": 1460, "5+ years": 1826}
+
+
+def contract_left_of(r: Dict[str, Any]) -> str:
+    """How long's left, as picked on the call (or worked out from an end date from an import)."""
+    if r.get("contract_left") in CONTRACT_LEFT[1:]:
+        return r["contract_left"]
+    ce = to_date(r.get("contract_end"))
+    if not ce:
+        return ""
+    days = (ce - now_uk().date()).days
+    if days < 0:
+        return "Out of contract"
+    if days < 365:
+        return "Under 1 year"
+    return "5+ years" if days >= 1826 else f"{days // 365} year{'s' if days // 365 > 1 else ''}"
+
+
+def contract_left_input(col: Any, r: Dict[str, Any], key: Optional[str] = None) -> Tuple[str, Optional[date]]:
+    """'Years left on contract' drop-down. Returns (choice, a rough end date for reminders and reports).
+    An exact end date already on the record is kept unless they pick something different."""
+    cur = contract_left_of(r)
+    kw = {"key": key} if key else {}
+    pick = col.selectbox("Years left on contract", CONTRACT_LEFT, index=CONTRACT_LEFT.index(cur),
+                         format_func=lambda x: x or "Not sure", help="Roughly how long until they can move", **kw)
+    if not pick:
+        return "", None
+    if pick == cur and to_date(r.get("contract_end")):
+        return pick, to_date(r.get("contract_end"))
+    return pick, now_uk().date() + timedelta(days=_CONTRACT_DAYS[pick])
 
 
 def lease_html(r: Dict[str, Any]) -> str:
@@ -10225,8 +10272,11 @@ def company_facts_html(r: Dict[str, Any]) -> str:
 TIME_SLOTS = [""] + [f"{h:02d}:{m:02d}" for h in range(8, 19) for m in (0, 30)]
 
 
+CALLBACK_LEAD_MINUTES = 2  # Timed call-backs join the top of the list this many minutes before they're due
+
+
 def due_now(r: Dict[str, Any], now: datetime) -> bool:
-    """Due a call: next action date has come, and if a time was given, it's within 10 minutes of it."""
+    """Due a call: next action date has come, and if a time was given, it's within CALLBACK_LEAD_MINUTES of it."""
     nd = to_date(r.get("next_action"))
     if not nd or nd > now.date():
         return False
@@ -10236,7 +10286,7 @@ def due_now(r: Dict[str, Any], now: datetime) -> bool:
         hh, mm = (int(x) for x in str(r["next_time"]).split(":")[:2])
     except ValueError:
         return True
-    return now + timedelta(minutes=10) >= now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return now + timedelta(minutes=CALLBACK_LEAD_MINUTES) >= now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
 
 # ---------------- Sales reps ----------------
@@ -11798,7 +11848,9 @@ def zoho_appt_note(rec: Dict[str, Any], appt: Dict[str, Any], notes: str) -> Tup
              f"Type: {appt.get('kind') or ''}", f"Meeting with: {appt.get('with') or rec.get('contact') or ''}",
              f"Sales rep going: {appt.get('rep') or ''}", f"Booked by: {appt.get('booked_by') or ''}",
              "Address: " + ", ".join(x for x in (rec.get("address"), rec.get("town"), rec.get("postcode")) if x),
-             f"Phone: {rec.get('phone') or rec.get('mobile') or ''}"]
+             f"Phone: {rec.get('phone') or rec.get('mobile') or ''}",
+             f"Handsets: {int(to_num(rec.get('handsets')) or 0) or ''}", f"Current provider: {rec.get('provider') or ''}",
+             f"Years left on contract: {contract_left_of(rec)}"]
     if notes.strip():
         lines.append(f"Call notes: {notes.strip()}")
     lines.append("Booked in the SW Sales Hub.")
