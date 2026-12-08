@@ -8894,9 +8894,10 @@ def render_caller_page() -> None:
             goto_view("local")
             st.rerun()
     rid = ss.get("caller_rid")
-    if rid not in data or (rid not in order and not ss.get("caller_pin") and rid != ss.get("caller_opened")):
+    if ss.pop("caller_pin", None) and rid in data:
+        ss["caller_opened"] = rid  # Picked by hand (from Call-backs, a list, etc.): keep them on screen
+    if rid not in data or (rid not in order and rid != ss.get("caller_opened")):
         rid = order[0] if order else None
-    ss.pop("caller_pin", None)
     if ss.get("caller_opened") and rid != ss.get("caller_opened"):
         ss.pop("caller_opened", None)
     if not rid:
