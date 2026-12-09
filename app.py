@@ -5672,7 +5672,10 @@ var s=P.document.createElement('script');s.textContent="(function(){var L=%d*600
 "document.addEventListener(e,a,{passive:true,capture:true});});"+
 "function chk(){if(Date.now()-t>L){t=Date.now();location.reload();}}"+
 "document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')chk();});"+
-"window.addEventListener('focus',chk);setInterval(chk,60000);})();";
+"window.addEventListener('focus',chk);setInterval(chk,60000);"+
+"document.addEventListener('keydown',function(e){var t=e.target;if(e.key!=='Enter'||e.shiftKey||e.isComposing||!t||"+
+"t.tagName!=='TEXTAREA'||!t.closest('.st-key-ca-notes'))return;e.preventDefault();var box=t.closest('.st-key-ca-notes');"+
+"t.blur();setTimeout(function(){var b=box.querySelector('button');if(b)b.click();},350);},true);})();";
 P.document.head.appendChild(s);})();
 """ % max(5, mins)
     with st.container(key="hub-idle"):
@@ -7226,6 +7229,7 @@ div[class*="st-key-card-sh"] { background: linear-gradient(180deg, rgba(22,31,51
 .sh-kpi .l { font-size: .72rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: .06em; margin-top: 6px; }
 .sh-kpi .f { font-size: .76rem; color: var(--faint); margin-top: 6px; }
 .st-key-hub-idle { display: none !important; }
+.st-key-ca-notes [data-testid="InputInstructions"] { display: none !important; }
 div[class*="st-key-ovt-"] { position: relative; }
 div[class*="st-key-ovt-"] .sh-kpi { margin-bottom: 12px; transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
 div[class*="st-key-ovt-"]:hover .sh-kpi { transform: translateY(-2px); border-color: var(--c) !important;
@@ -8940,8 +8944,25 @@ def render_caller_page() -> None:
             if is_tps(r):
                 st.warning("⛔ This number is on the TPS/CTPS register. Don't make an unsolicited sales call to it"
                            " unless they've agreed to hear from you. Tick 'OK to call' in the details below if they have.")
-            notes = st.text_area("Notes from this call", key=f"ca_notes_{rid}", height=80,
-                                 placeholder="Who you spoke to, what they said…")
+            if ss.pop("_clear_notes", None) == rid:
+                ss[f"ca_notes_{rid}"] = ""
+            with st.container(key="ca-notes"):
+                notes = st.text_area("Notes from this call", key=f"ca_notes_{rid}", height=80,
+                                     placeholder="Who you spoke to, what they said… (Enter saves it, Shift+Enter for a new line)")
+                n1, n2 = st.columns([1, 2.4], vertical_alignment="center")
+                if n1.button("💾 Save note", key=f"ca_savenote_{rid}", **FULL_WIDTH,
+                             help="Adds the note to their history now. Pressing Enter in the box does the same."):
+                    if notes.strip():
+                        latest = crm_get().get(rid) or r
+                        rec_ = dict(latest, calls=calls_of(latest) + [{"at": now_uk().isoformat(timespec="seconds"),
+                                                                     "by": crm_user() or "Unknown", "outcome": "Note",
+                                                                     "notes": notes.strip()}])
+                        crm_save({rid: rec_}, f"note for {rec_label(r)}")
+                        ss["sh_flash"] = f"📝 Note saved for {esc(rec_label(r))}."
+                        ss["_clear_notes"] = rid
+                    ss["caller_pin"] = True
+                    st.rerun()
+                n2.caption("Or just pick an outcome below: whatever's in the box is saved with it.")
             with st.expander("📝 What you found out: handsets, provider, contract end, contact",
                              expanded=not (r.get("handsets") or r.get("provider"))):
                 k1, k2, k3 = st.columns(3)
