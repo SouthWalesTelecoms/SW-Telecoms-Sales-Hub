@@ -8859,7 +8859,13 @@ def render_caller_page() -> None:
                    if changed else "Change the filters above, then press Build my call list.")
     seg, fut = live["seg"], bool(live.get("fut"))
     focus = [r for r in (ss.get("caller_focus") or []) if r in data]
-    order = focus or caller_queue(data, seg, fut, crm_user())
+    skipped = ss.setdefault("ca_skipped", set())
+    # Closed at Companies House, or skipped this session: off the list (a hand-picked list keeps them)
+    _q = [x for x in caller_queue(data, seg, fut, crm_user()) if data[x].get("trading_ok") is not False]
+    order = focus or [x for x in _q if x not in skipped]
+    if not order and _q and not focus:  # Only skipped ones left: bring them back round
+        skipped.clear()
+        order = _q
     now_ = now_uk()
     due_n = sum(1 for rid in order if due_now(data[rid], now_))
     calls_today = sum(1 for r in data.values() if isinstance(r, dict) for c in calls_of(r)
@@ -8913,7 +8919,10 @@ def render_caller_page() -> None:
         k1.error(f"🏛 Companies House says {rec_label(r)} is **{r.get('company_status') or 'no longer trading'}**."
                  " Worth skipping: they're left out of the call list from now on.")
         if k2.button("⏭ Skip to the next one", key=f"ca_chskip_{rid}", type="primary", **FULL_WIDTH):
-            ss["caller_rid"] = None
+            skipped.add(rid)
+            rest = [x for x in order if x != rid and data[x].get("trading_ok") is not False]
+            ss["caller_rid"] = rest[0] if rest else None
+            ss.pop("caller_opened", None)
             st.rerun()
     left, right = st.columns([1.25, 1], gap="large")
     with left:
@@ -9056,8 +9065,10 @@ def render_caller_page() -> None:
                     st.rerun()
             if x4.button("⏭ Skip", key=f"ca_skip_{rid}", **FULL_WIDTH, help="Move on without logging anything"):
                 nxt = order[(order.index(rid) + 1) % len(order)] if rid in order and len(order) > 1 else None
+                if not focus:
+                    skipped.add(rid)  # Leaves them for later in the session rather than coming straight back
                 ss["caller_rid"] = nxt
-                ss["caller_pin"] = True
+                ss.pop("caller_opened", None)
                 st.rerun()
             with st.expander("💷 Sold on the phone"):
                 deal = deal_inputs(f"ca_deal_{rid}", r)
