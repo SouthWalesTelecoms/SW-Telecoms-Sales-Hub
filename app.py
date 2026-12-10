@@ -11267,12 +11267,50 @@ def zoho_fetch_deals() -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for off in range(0, 2000, 200):
         rows = ZOHO.coql("select id, Deal_Name, Stage, Closing_Date, Created_Time, Modified_Time, Account_Name, "
-                         "Account_Name.Account_Name, Account_Name.System_Install_Date from Deals where Stage is not null "
+                         "Account_Name.Account_Name, Account_Name.System_Install_Date, Deal_Type, Lead_Source, Finance_Type, "
+                         "Total_Lease_Value, Total_Settlements, Total_Lease_GP, Monthly_Network_Spend, No_of_Handsets, "
+                         "Postal_Code, City, Owner.first_name, Owner.last_name, Field_Agent.first_name, Field_Agent.last_name, "
+                         "Telemarketer.first_name, Telemarketer.last_name from Deals where Stage is not null "
                          f"order by Modified_Time desc limit {off}, 200")
         out += rows
         if len(rows) < 200:
             break
     return out
+
+
+def zoho_sw_deal_type() -> str:
+    """Zoho's Deal Type for this hub's deals (the banner they were sold under)."""
+    return _secret_value("ZOHO_DEAL_TYPE", "South Wales Comms")
+
+
+def _zname(d: Dict[str, Any], f: str) -> str:
+    return " ".join(x for x in (d.get(f"{f}.first_name"), d.get(f"{f}.last_name")) if x).strip()
+
+
+def zoho_deal_figures(d: Dict[str, Any]) -> Dict[str, Any]:
+    """The sold figures on a Zoho deal, in the hub's deal fields."""
+    num = lambda k: float(to_num(d.get(k)) or 0)  # noqa: E731
+    ft = (d.get("Finance_Type") or "").strip().lower()
+    out = {"turnover": num("Total_Lease_Value"), "cash": num("Total_Lease_GP"), "mrr": num("Monthly_Network_Spend"),
+           "kind": "Lease" if ft == "lease" else ("Recurring" if ft == "network" else ""),
+           "won_by": _zname(d, "Field_Agent") or _zname(d, "Owner"),
+           "origin": canon_origin(d.get("Lead_Source")) if d.get("Lead_Source") else "",
+           "won_at": str(d.get("Closing_Date") or "")[:10] or str(d.get("Modified_Time") or "")[:10]}
+    if num("Total_Settlements"):
+        out["settlement_value"] = num("Total_Settlements")
+    return {k: v for k, v in out.items() if v}
+
+
+def fill_deal_from_zoho(deal: Dict[str, Any], d: Dict[str, Any]) -> bool:
+    """Fills the hub deal's empty figures from Zoho (anything already typed into the hub is kept)."""
+    changed = False
+    for k, v in zoho_deal_figures(d).items():
+        if not to_num(deal.get(k)) if isinstance(v, float) else not deal.get(k):
+            deal[k] = v
+            changed = True
+    if deal.get("settlement_value") and "Settlements" not in str(deal.get("notes") or "") and changed:
+        deal["notes"] = (str(deal.get("notes") or "") + f" Settlements £{deal['settlement_value']:,.0f} (from Zoho).").strip()
+    return changed
 
 
 def _zoho_put(module: str, row: Dict[str, Any]) -> None:
@@ -11343,6 +11381,8 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
             deal["installed_at"] = deal.get("installed_at") or inst
         if new == "Won" and not deal.get("won_at"):
             deal["won_at"] = str(d.get("Closing_Date") or today.isoformat())[:10]
+        if zs == "Closed Won" and fill_deal_from_zoho(deal, d):
+            res["pulled"].append(f"{rec_label(r)}: sale figures from Zoho")
         if new != hub:
             rec["calls"] = calls_of(rec) + [{"at": stamp, "by": "Zoho", "outcome": "Status changed",
                                              "notes": f"{hub} → {new} (Zoho deal stage: {zs or 'blank'})"}]
@@ -11380,6 +11420,47 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
             if new in SOLD or deal:
                 rec["deal"] = deal
             changes[rec["id"]] = rec
+    # Sold in Zoho under this hub's banner but not in the hub yet: bring them in
+    if rids is None:
+        linked = {str((r.get("zoho_deal") or {}).get("id")) for r in data.values() if isinstance(r, dict)}
+        linked |= {str(c.get("zoho_deal", {}).get("id")) for c in changes.values()}
+        by_co = {}
+        for r in data.values():
+            if isinstance(r, dict) and r.get("id") and r["id"] not in changes:
+                by_co.setdefault(_co_key(rec_label(r)), r)
+        sw_type = zoho_sw_deal_type().lower()
+        for d in deals:
+            if d.get("Stage") != "Closed Won" or str(d.get("Deal_Type") or "").lower() != sw_type or str(d["id"]) in linked:
+                continue
+            acc = d.get("Account_Name") or {}
+            name = d.get("Account_Name.Account_Name") or re.sub(r"\s+-\s+SW Telecoms.*$", "", d.get("Deal_Name") or "", flags=re.I)
+            inst = str(d.get("Account_Name.System_Install_Date") or "")[:10]
+            hit = by_co.get(_co_key(name)) or by_co.get(_co_key(d.get("Deal_Name") or ""))
+            rec = dict(hit) if hit else {"id": new_id(), "company": name, "created_by": "Zoho", "source": "Zoho (sold deal)",
+                                         "postcode": d.get("Postal_Code") or "", "town": (d.get("City") or "").title()
+                                         if str(d.get("City") or "").lower() != "tbc" else "", "calls": []}
+            deal = dict(rec.get("deal") or {})
+            fill_deal_from_zoho(deal, d)
+            if inst:
+                deal["install_date"] = deal.get("install_date") or inst
+                deal["installed_at"] = deal.get("installed_at") or inst
+            if d.get("No_of_Handsets") and not rec.get("handsets"):
+                rec["handsets"] = int(to_num(d["No_of_Handsets"]))
+            if deal.get("origin") and not rec.get("lead_source"):
+                rec["lead_source"] = deal["origin"]
+            old = rec.get("status") or "New"
+            rec["status"] = "Installed" if inst else ("Installed" if old == "Installed" else "Won")
+            booker = _zname(d, "Telemarketer")
+            rec["calls"] = calls_of(rec) + [{"at": stamp, "by": "Zoho", "outcome": "Won" if not hit else "Status changed",
+                                             "notes": f"Sold deal brought in from Zoho ({d.get('Deal_Name')})"
+                                                      + (f": sold by {deal.get('won_by')}" if deal.get("won_by") else "")
+                                                      + (f", booked by {booker}" if booker else "") + "."}]
+            rec["deal"] = deal
+            rec["zoho_deal"] = {"id": str(d["id"]), "account_id": str(acc.get("id") or ""), "stage": "Closed Won",
+                                "name": d.get("Deal_Name") or "", "synced_at": stamp}
+            changes[rec["id"]] = rec
+            res.setdefault("imported", []).append(rec_label(rec))
+            res["pulled"].append(f"{rec_label(rec)}: sale brought in from Zoho")
     if changes:
         crm_save(changes, f"Zoho deals: {len(res['pulled'])} in, {len(res['pushed'])} out")
     st.session_state["zds_at"] = now
