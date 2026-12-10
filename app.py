@@ -11295,6 +11295,20 @@ def zoho_install_dates(d: Dict[str, Any]) -> Tuple[str, str]:
     return "", start
 
 
+def zoho_sw_accounts() -> Dict[str, Dict[str, Any]]:
+    """This hub's customers in Zoho: accounts whose Account Type is ZOHO_ACCOUNT_TYPE ('South Wales Comms')."""
+    typ = _secret_value("ZOHO_ACCOUNT_TYPE", "South Wales Comms").replace("'", "\\'")
+    out: Dict[str, Dict[str, Any]] = {}
+    for off in range(0, 2000, 200):
+        rows = ZOHO.coql("select id, Account_Name, Phone, START_DATE, MONTHLY_RENTAL, INVOICE_TOTAL, LEASING_COMPANY, "
+                         f"System_Install_Date, Billing_Code, Billing_City from Accounts where Account_Type = '{typ}' "
+                         f"limit {off}, 200")
+        out.update({str(r["id"]): r for r in rows})
+        if len(rows) < 200:
+            break
+    return out
+
+
 def _zname(d: Dict[str, Any], f: str) -> str:
     return " ".join(x for x in (d.get(f"{f}.first_name"), d.get(f"{f}.last_name")) if x).strip()
 
@@ -11447,8 +11461,11 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
             if isinstance(r, dict) and r.get("id") and r["id"] not in changes:
                 by_co.setdefault(_co_key(rec_label(r)), r)
         sw_type = zoho_sw_deal_type().lower()
-        for d in deals:
-            if d.get("Stage") != "Closed Won" or str(d.get("Deal_Type") or "").lower() != sw_type or str(d["id"]) in linked:
+        sw_accounts = zoho_sw_accounts()
+        for d in deals:  # A sale is ours if the deal's Deal Type says so, or it's on one of our accounts
+            ours = (str(d.get("Deal_Type") or "").lower() == sw_type
+                    or str((d.get("Account_Name") or {}).get("id") or "") in sw_accounts)
+            if d.get("Stage") != "Closed Won" or not ours or str(d["id"]) in linked:
                 continue
             acc = d.get("Account_Name") or {}
             name = d.get("Account_Name.Account_Name") or re.sub(r"\s+-\s+SW Telecoms.*$", "", d.get("Deal_Name") or "", flags=re.I)
@@ -11481,6 +11498,50 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
             changes[rec["id"]] = rec
             res.setdefault("imported", []).append(rec_label(rec))
             res["pulled"].append(f"{rec_label(rec)}: sale brought in from Zoho")
+            by_co.pop(_co_key(rec_label(rec)), None)
+        # Our customers in Zoho with no sold deal (e.g. taken on before deals were used): bring the account in
+        acc_linked = {str((r.get("zoho_deal") or {}).get("account_id") or "") for r in list(data.values()) + list(changes.values())
+                      if isinstance(r, dict)}
+        acc_linked |= {str((r.get("zoho_account") or {}).get("id") or "") for r in list(data.values()) + list(changes.values())
+                       if isinstance(r, dict)}
+        for aid, a in sw_accounts.items():
+            if aid in acc_linked:
+                continue
+            name = a.get("Account_Name") or ""
+            hit = by_co.get(_co_key(name))
+            if hit and ((hit.get("zoho_deal") or {}).get("account_id") or (hit.get("zoho_account") or {}).get("id")):
+                continue
+            start = str(a.get("START_DATE") or "")[:10]
+            inst = str(a.get("System_Install_Date") or "")[:10] or (start if start and start <= today.isoformat() else "")
+            rec = dict(hit) if hit else {"id": new_id(), "company": name, "created_by": "Zoho", "source": "Zoho (customer account)",
+                                         "postcode": a.get("Billing_Code") or "", "town": (a.get("Billing_City") or "").title(),
+                                         "phone": a.get("Phone") or "", "calls": []}
+            deal = dict(rec.get("deal") or {})
+            rent, inv = float(to_num(a.get("MONTHLY_RENTAL")) or 0), float(to_num(a.get("INVOICE_TOTAL")) or 0)
+            if inv and not to_num(deal.get("turnover")):
+                deal["turnover"] = inv
+            if rent and not deal.get("kind"):
+                deal["kind"] = "Lease"
+            if not deal.get("won_at") and (start or inst):
+                deal["won_at"] = start or inst
+            if inst:
+                deal["install_date"] = deal.get("install_date") or inst
+                deal["installed_at"] = deal.get("installed_at") or inst
+            elif start:
+                deal["install_date"] = deal.get("install_date") or start
+            if rent and "Lease rental" not in str(deal.get("notes") or ""):
+                deal["notes"] = (str(deal.get("notes") or "") + f" Lease rental £{rent:,.2f}/month"
+                                 + (f" with {a.get('LEASING_COMPANY')}" if a.get("LEASING_COMPANY") else "")
+                                 + " (from the Zoho account; no sold deal in Zoho).").strip()
+            old = rec.get("status") or "New"
+            rec["status"] = "Installed" if (inst or old == "Installed") else "Won"
+            rec["calls"] = calls_of(rec) + [{"at": stamp, "by": "Zoho", "outcome": "Won" if not hit else "Status changed",
+                                             "notes": f"South Wales Comms customer brought in from the Zoho account ({name})."}]
+            rec["deal"] = deal
+            rec["zoho_account"] = {"id": aid, "synced_at": stamp}
+            changes[rec["id"]] = rec
+            res.setdefault("imported", []).append(rec_label(rec))
+            res["pulled"].append(f"{rec_label(rec)}: customer brought in from Zoho")
     if changes:
         crm_save(changes, f"Zoho deals: {len(res['pulled'])} in, {len(res['pushed'])} out")
     st.session_state["zds_at"] = now
