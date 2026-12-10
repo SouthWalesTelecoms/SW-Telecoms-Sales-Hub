@@ -11310,6 +11310,9 @@ def zoho_deal_figures(d: Dict[str, Any]) -> Dict[str, Any]:
            "won_at": str(d.get("Closing_Date") or "")[:10] or str(d.get("Modified_Time") or "")[:10]}
     if num("Total_Settlements"):
         out["settlement_value"] = num("Total_Settlements")
+    if out["mrr"]:  # The SW pricebook sells everything at cost + 20%, so the margin is that share of the monthly service
+        mk = float(to_num(_secret_value("SERVICE_MARKUP_PERCENT", "20")) or 20) / 100
+        out["margin_pm"] = round(out["mrr"] * mk / (1 + mk), 2)
     return {k: v for k, v in out.items() if v}
 
 
