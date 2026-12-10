@@ -11267,7 +11267,7 @@ def zoho_fetch_deals() -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for off in range(0, 2000, 200):
         rows = ZOHO.coql("select id, Deal_Name, Stage, Closing_Date, Created_Time, Modified_Time, Account_Name, "
-                         "Account_Name.Account_Name, Account_Name.System_Install_Date, Deal_Type, Lead_Source, Finance_Type, "
+                         "Account_Name.Account_Name, Account_Name.System_Install_Date, Account_Name.START_DATE, Deal_Type, Lead_Source, Finance_Type, "
                          "Total_Lease_Value, Total_Settlements, Total_Lease_GP, Monthly_Network_Spend, No_of_Handsets, "
                          "Postal_Code, City, Owner.first_name, Owner.last_name, Field_Agent.first_name, Field_Agent.last_name, "
                          "Telemarketer.first_name, Telemarketer.last_name from Deals where Stage is not null "
@@ -11281,6 +11281,18 @@ def zoho_fetch_deals() -> List[Dict[str, Any]]:
 def zoho_sw_deal_type() -> str:
     """Zoho's Deal Type for this hub's deals (the banner they were sold under)."""
     return _secret_value("ZOHO_DEAL_TYPE", "South Wales Comms")
+
+
+def zoho_install_dates(d: Dict[str, Any]) -> Tuple[str, str]:
+    """(installed on, planned for). The account's System Install Date if filled in; otherwise the lease START DATE,
+    since a lease can't start until the kit's in and working. A start date still to come is the planned install."""
+    sysd = str(d.get("Account_Name.System_Install_Date") or "")[:10]
+    if sysd:
+        return sysd, ""
+    start = str(d.get("Account_Name.START_DATE") or "")[:10]
+    if start and start <= now_uk().date().isoformat():
+        return start, ""
+    return "", start
 
 
 def _zname(d: Dict[str, Any], f: str) -> str:
@@ -11364,7 +11376,10 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
         zd = dict(r.get("zoho_deal") or {})
         zs, prev = d.get("Stage") or "", zd.get("stage")
         acc = d.get("Account_Name") or {}
-        inst = str(d.get("Account_Name.System_Install_Date") or "")[:10]
+        inst, planned = zoho_install_dates(d)
+        sys_inst = str(d.get("Account_Name.System_Install_Date") or "")[:10]
+        if planned and d.get("Stage") == "Closed Won" and not deal.get("install_date"):
+            deal["install_date"] = planned
         hub = r.get("status") or "New"
         target = ZOHO_STAGE_TO_HUB.get(zs, "")
         new = hub
@@ -11403,7 +11418,7 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
                 want = "Closed Lost"
                 res["pushed"].append(f"{rec_label(r)}: deal → Closed Lost")
             idate = str(deal.get("install_date") or deal.get("installed_at") or "")[:10]
-            if new == "Installed" and not inst and idate and acc.get("id") and zd.get("install_sent") != idate:
+            if new == "Installed" and not sys_inst and not inst and idate and acc.get("id") and zd.get("install_sent") != idate:
                 _zoho_put("Accounts", {"id": str(acc["id"]), "System_Install_Date": idate})
                 zd["install_sent"] = idate
                 res["pushed"].append(f"{rec_label(r)}: System Install Date {to_date(idate).strftime('%d/%m/%Y')}")
@@ -11434,7 +11449,7 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
                 continue
             acc = d.get("Account_Name") or {}
             name = d.get("Account_Name.Account_Name") or re.sub(r"\s+-\s+SW Telecoms.*$", "", d.get("Deal_Name") or "", flags=re.I)
-            inst = str(d.get("Account_Name.System_Install_Date") or "")[:10]
+            inst, planned = zoho_install_dates(d)
             hit = by_co.get(_co_key(name)) or by_co.get(_co_key(d.get("Deal_Name") or ""))
             rec = dict(hit) if hit else {"id": new_id(), "company": name, "created_by": "Zoho", "source": "Zoho (sold deal)",
                                          "postcode": d.get("Postal_Code") or "", "town": (d.get("City") or "").title()
@@ -11444,6 +11459,8 @@ def zoho_deal_sync(rids: Optional[List[str]] = None) -> Dict[str, Any]:
             if inst:
                 deal["install_date"] = deal.get("install_date") or inst
                 deal["installed_at"] = deal.get("installed_at") or inst
+            elif planned:
+                deal["install_date"] = deal.get("install_date") or planned
             if d.get("No_of_Handsets") and not rec.get("handsets"):
                 rec["handsets"] = int(to_num(d["No_of_Handsets"]))
             if deal.get("origin") and not rec.get("lead_source"):
